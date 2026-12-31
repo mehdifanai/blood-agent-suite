@@ -5,7 +5,7 @@ namespace blood_agent_mesh
 // cycle detection, token/cost budget caps, and `blood_ucan` capability
 // attenuation enforcement. Zero host capabilities (`caps: []`), zero FFI.
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const DEFAULT_MAX_HOPS: u64 = 8u64
 pub const HARD_MAX_HOPS: u64 = 64u64
 

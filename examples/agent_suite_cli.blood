@@ -5,7 +5,7 @@ namespace agent_suite_cli
 // `std.sys.Env` (for CLI args only) — zero native C libc bindings.
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-agent-suite CLI v0.1.0 (zero-capability core packages)")
+    std.sys.Stdio.eprintln("blood-agent-suite CLI v0.2.0 (zero-capability core packages)")
     std.sys.Stdio.eprintln("Usage: agent_suite_cli <dap|agui|ucan|statechart|intoto|mesh> [FILE|-]")
 }
 

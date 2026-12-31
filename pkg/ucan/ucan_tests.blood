@@ -303,3 +303,338 @@ test "ucan_p1_null_fields_duplicate_keys_and_field_order" {
     assert r_order.contains("\"valid\":true")
 }
 
+priv fn ucan_seed_from_hex(hex_s: str) -> [u8; 32] {
+    match decode_hex_32(hex_s) {
+        .Some(s) => s
+        .None => {
+            assert false
+            [0u8; 32]
+        }
+    }
+}
+
+priv fn ucan_hex_to_vec(hex_s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_s) catch {
+        std.Malformed { .. } => {
+            assert false
+            []
+        }
+    }
+}
+
+test "ucan_ed25519_rfc8032_vectors_and_noncanonical_s" {
+    // RFC 8032 Section 7.1 test vector #1 (empty message)
+    let seed1 = ucan_seed_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pub1_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let sig1_hex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    assert ed25519_public_hex(seed1) == pub1_hex
+    let got1 = std.crypto.ed25519_sign_bytes(seed1, "")
+    assert std.enc.hex_str(got1[0u64..64u64]) == sig1_hex
+    let pk1 = ucan_seed_from_hex(pub1_hex)
+    let sig1 = ucan_hex_to_vec(sig1_hex)
+    assert std.crypto.ed25519_verify_bytes(pk1, "", sig1.view_of()) is .Valid
+
+    // RFC 8032 Section 7.1 test vector #2 (0x72)
+    let seed2 = ucan_seed_from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pub2_hex = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let sig2_hex = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    let msg2: [u8; 1] = [0x72u8]
+    assert ed25519_public_hex(seed2) == pub2_hex
+    let got2 = std.crypto.ed25519_sign_bytes(seed2, msg2[0u64..1u64])
+    assert std.enc.hex_str(got2[0u64..64u64]) == sig2_hex
+    let pk2 = ucan_seed_from_hex(pub2_hex)
+    let sig2 = ucan_hex_to_vec(sig2_hex)
+    assert std.crypto.ed25519_verify_bytes(pk2, msg2[0u64..1u64], sig2.view_of()) is .Valid
+
+    // RFC 8032 Section 7.1 test vector #3 (0xaf82)
+    let seed3 = ucan_seed_from_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pub3_hex = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+    let sig3_hex = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    let msg3: [u8; 2] = [0xafu8, 0x82u8]
+    assert ed25519_public_hex(seed3) == pub3_hex
+    let got3 = std.crypto.ed25519_sign_bytes(seed3, msg3[0u64..2u64])
+    assert std.enc.hex_str(got3[0u64..64u64]) == sig3_hex
+    let pk3 = ucan_seed_from_hex(pub3_hex)
+    let sig3 = ucan_hex_to_vec(sig3_hex)
+    assert std.crypto.ed25519_verify_bytes(pk3, msg3[0u64..2u64], sig3.view_of()) is .Valid
+
+    // Non-canonical signature S = S_1 + L (malleable, S >= L) MUST be rejected
+    let malleable1 = ucan_hex_to_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")
+    assert std.crypto.ed25519_verify_bytes(pk1, "", malleable1.view_of()) is .Invalid
+
+    // Non-canonical signature S = L MUST be rejected
+    let s_eq_l = ucan_hex_to_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    assert std.crypto.ed25519_verify_bytes(pk1, "", s_eq_l.view_of()) is .Invalid
+
+    // Ed25519SigCap layer rejects malleable S >= L, uppercase hex, non-canonical base64, and identity/small-order/non-canonical pubkeys
+    let sig1_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw=="
+    let mal1_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVMjHhyqgZOBJ27MBP78pOA0lv18FlbviRlUUFDjnoQGw=="
+    let nopad_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw"
+    let ws_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw== "
+    let nzpad_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCx=="
+    let urlsafe_b64 = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-w=="
+
+    let tk: std.Map<str, str> = std.Map.new()
+    tk.insert("did:key:v1", pub1_hex)
+    provide { Ed25519SigCap(tk) } {
+        assert VerifySigCap.is_cryptographic()
+        assert VerifySigCap.mode_label() == "ed25519_std_crypto_unaudited"
+        assert VerifySigCap.verify("did:key:v1", "", "ed25519:$sig1_hex")
+        assert VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$sig1_b64")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519:e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519:${std.text.ascii_upper_str(sig1_hex)}")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$mal1_b64")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$nopad_b64")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$ws_b64")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$nzpad_b64")
+        assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$urlsafe_b64")
+    }
+
+    // Identity (00..00), small-order (0100..00), and non-canonical y=p-1 / y=p pubkeys rejected
+    let pk_zero = ucan_seed_from_hex("0000000000000000000000000000000000000000000000000000000000000000")
+    let pk_one = ucan_seed_from_hex("0100000000000000000000000000000000000000000000000000000000000000")
+    let pk_noncanon = ucan_seed_from_hex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    let pk_ge_p = ucan_seed_from_hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    assert std.crypto.ed25519_verify_bytes(pk_zero, "", sig1.view_of()) is .Invalid
+    assert std.crypto.ed25519_verify_bytes(pk_one, "", sig1.view_of()) is .Invalid
+    assert std.crypto.ed25519_verify_bytes(pk_noncanon, "", sig1.view_of()) is .Invalid
+    assert std.crypto.ed25519_verify_bytes(pk_ge_p, "", sig1.view_of()) is .Invalid
+}
+
+test "ucan_ed25519_2hop_chain_and_tamper_rejection" {
+    let seed_root = ucan_seed_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let seed_a = ucan_seed_from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let seed_eve = ucan_seed_from_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pk_root = ed25519_public_hex(seed_root)
+    let pk_a = ed25519_public_hex(seed_a)
+    let pk_eve = ed25519_public_hex(seed_eve)
+
+    let tok1 = UcanToken {
+        version: "1.0.0",
+        iss: "did:key:root",
+        aud: "did:key:a",
+        nbf: 100u64,
+        exp: 500u64,
+        nonce: "n1",
+        caps: [Capability { scheme: "fs", action: "read", resource: "/repo/**" }],
+        sig: "",
+    }
+    tok1.sig = ed25519_sign_token(seed_root, tok1)
+
+    let tok2 = UcanToken {
+        version: "1.0.0",
+        iss: "did:key:a",
+        aud: "did:key:b",
+        nbf: 150u64,
+        exp: 400u64,
+        nonce: "n2",
+        caps: [Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" }],
+        sig: "",
+    }
+    let tok2_payload = canonical_token_payload(tok2)
+    let tok2_raw_sig = std.crypto.ed25519_sign_bytes(seed_a, tok2_payload.view_of())
+    let tok2_b64 = std.enc.base64_str(tok2_raw_sig[0u64..64u64], .Standard)
+    tok2.sig = "ed25519-b64:$tok2_b64"
+
+    let tk_json = "{\"did:key:root\":\"$pk_root\",\"did:key:a\":\"$pk_a\"}"
+    let tr_json = "[\"did:key:root\"]"
+    let t1_json = "{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"],\"sig\":\"${tok1.sig}\"}"
+    let t2_json = "{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"n2\",\"caps\":[\"fs:read:/repo/src/*.blood\"],\"sig\":\"${tok2.sig}\"}"
+
+    // Valid 2-hop chain (hex + base64 sigs) with trustedRoots and summary fields
+    let ok = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_json,$t2_json]}")
+    assert ok.contains("\"valid\":true")
+    assert ok.contains("\"chainLength\":2")
+    assert ok.contains("\"rootIssuer\":\"did:key:root\"")
+    assert ok.contains("\"leafAudience\":\"did:key:b\"")
+    assert ok.contains("\"effectiveCaps\":[\"fs:read:/repo/src/*.blood\"]")
+    assert ok.contains("\"verifierMode\":\"ed25519_std_crypto_unaudited\"")
+    assert ok.contains("\"cryptographicVerification\":true")
+    assert ok.contains("verified via")
+
+    // Field-order independence: chain before sigMode, trustedKeys & trustedRoots
+    let ok_ord = ucan_verify_json("{\"chain\":[$t1_json,$t2_json],\"trustedRoots\":$tr_json,\"trustedKeys\":$tk_json,\"sigMode\":\"ed25519\",\"now\":200}")
+    assert ok_ord.contains("\"valid\":true") && ok_ord.contains("\"cryptographicVerification\":true")
+
+    // P1-1: Delegate-as-root attack (a signs 1-hop fs:write:/** while only root is in trustedRoots)
+    let forged_root = UcanToken {
+        version: "1.0.0",
+        iss: "did:key:a",
+        aud: "did:key:b",
+        nbf: 100u64,
+        exp: 500u64,
+        nonce: "evil-root",
+        caps: [Capability { scheme: "fs", action: "write", resource: "/**" }],
+        sig: "",
+    }
+    forged_root.sig = ed25519_sign_token(seed_a, forged_root)
+    let forged_json = "{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":100,\"exp\":500,\"nonce\":\"evil-root\",\"caps\":[\"fs:write:/**\"],\"sig\":\"${forged_root.sig}\"}"
+    let r_del_root = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$forged_json]}")
+    assert r_del_root.contains("\"valid\":false")
+    assert r_del_root.contains("\"code\":\"untrusted_root\"")
+    assert r_del_root.contains("\"cryptographicVerification\":false")
+    assert r_del_root.contains("\"rootIssuer\":\"\"")
+    assert r_del_root.contains("\"effectiveCaps\":[]")
+    assert !r_del_root.contains("verified via")
+
+    // Missing / empty / unknown-entry / duplicate / non-string trustedRoots rejected
+    let r_no_tr = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"chain\":[$t1_json]}")
+    assert r_no_tr.contains("\"valid\":false") && r_no_tr.contains("\"code\":\"bad_json\"") && r_no_tr.contains("\"cryptographicVerification\":false") && !r_no_tr.contains("verified via")
+
+    let r_empty_tr = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":[],\"chain\":[$t1_json]}")
+    assert r_empty_tr.contains("\"valid\":false") && r_empty_tr.contains("\"code\":\"bad_json\"")
+
+    let r_unk_tr = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":[\"did:key:missing\"],\"chain\":[$t1_json]}")
+    assert r_unk_tr.contains("\"valid\":false") && r_unk_tr.contains("\"code\":\"bad_json\"")
+
+    let r_dup_tr = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":[\"did:key:root\",\"did:key:root\"],\"chain\":[$t1_json]}")
+    assert r_dup_tr.contains("\"valid\":false") && r_dup_tr.contains("\"code\":\"bad_json\"")
+
+    // P1-3: trustedKeys / trustedRoots with omitted sigMode or typoed "sigmode" -> bad_json (no silent downgrade)
+    let r_tk_nosig = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"trustedKeys\":$tk_json,\"chain\":[$t1_json]}")
+    assert r_tk_nosig.contains("\"valid\":false") && r_tk_nosig.contains("\"code\":\"bad_json\"")
+
+    let r_tk_typo = ucan_verify_json("{\"now\":200,\"sigmode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_tk_typo.contains("\"valid\":false") && r_tk_typo.contains("\"code\":\"bad_json\"")
+
+    let r_tk_struct = ucan_verify_json("{\"now\":200,\"sigMode\":\"structural\",\"trustedKeys\":$tk_json,\"chain\":[$t1_json]}")
+    assert r_tk_struct.contains("\"valid\":false") && r_tk_struct.contains("\"code\":\"bad_json\"")
+
+    let r_tr_nosig = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_tr_nosig.contains("\"valid\":false") && r_tr_nosig.contains("\"code\":\"bad_json\"")
+
+    // P1-2: Empty keyid & duplicate pubkey values in trustedKeys -> bad_json
+    let r_empty_kid = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{\"\":\"$pk_root\"},\"trustedRoots\":[\"\"],\"chain\":[$t1_json]}")
+    assert r_empty_kid.contains("\"valid\":false") && r_empty_kid.contains("\"code\":\"bad_json\"")
+
+    let r_dup_pk = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{\"did:key:root\":\"$pk_root\",\"did:key:alias\":\"$pk_root\"},\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_dup_pk.contains("\"valid\":false") && r_dup_pk.contains("\"code\":\"bad_json\"")
+
+    // Tampered capability rejected (cryptographicVerification: false, warning truthful)
+    let t2_tampered = "{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"n2\",\"caps\":[\"fs:read:/repo/src/other.blood\"],\"sig\":\"${tok2.sig}\"}"
+    let r_tamp = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_json,$t2_tampered]}")
+    assert r_tamp.contains("\"valid\":false") && r_tamp.contains("\"code\":\"signature_rejected\"") && r_tamp.contains("\"cryptographicVerification\":false") && !r_tamp.contains("verified via")
+
+    // Expired in ed25519 mode MUST emit cryptographicVerification: false and ed25519 verifierMode
+    let r_exp = ucan_verify_json("{\"now\":500,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_exp.contains("\"valid\":false") && r_exp.contains("\"code\":\"expired\"") && r_exp.contains("\"cryptographicVerification\":false") && r_exp.contains("\"verifierMode\":\"ed25519_std_crypto_unaudited\"") && !r_exp.contains("verified via")
+
+    // Wrong issuer key in trustedKeys rejected
+    let wrong_tk = "{\"did:key:root\":\"$pk_eve\",\"did:key:a\":\"$pk_a\"}"
+    let r_wrong = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$wrong_tk,\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_wrong.contains("\"valid\":false") && r_wrong.contains("\"code\":\"signature_rejected\"") && r_wrong.contains("\"cryptographicVerification\":false")
+
+    // Unknown issuer rejected
+    let unk_tk = "{\"did:key:someone-else\":\"$pk_root\"}"
+    let r_unk = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$unk_tk,\"trustedRoots\":[\"did:key:someone-else\"],\"chain\":[$t1_json]}")
+    assert r_unk.contains("\"valid\":false") && r_unk.contains("\"code\":\"untrusted_root\"") && r_unk.contains("\"cryptographicVerification\":false")
+
+    // Malformed / short / structural sig rejected
+    let t1_short = "{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"],\"sig\":\"ed25519:abcd\"}"
+    let r_short = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_short]}")
+    assert r_short.contains("\"valid\":false") && r_short.contains("\"code\":\"signature_rejected\"")
+
+    let struct_sig = structural_tag_token(tok1)
+    let t1_struct = "{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"],\"sig\":\"$struct_sig\"}"
+    let r_struct = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_struct]}")
+    assert r_struct.contains("\"valid\":false") && r_struct.contains("\"code\":\"signature_rejected\"")
+
+    // autoTag MUST be ignored in ed25519 mode
+    let t1_nosig = "{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]}"
+    let r_auto = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_nosig]}")
+    assert r_auto.contains("\"valid\":false") && r_auto.contains("\"code\":\"signature_rejected\"")
+
+    // sigMode validation and conflict checks
+    let r_unk_mode = ucan_verify_json("{\"now\":200,\"sigMode\":\"rsa\",\"chain\":[$t1_json]}")
+    assert r_unk_mode.contains("\"valid\":false") && r_unk_mode.contains("\"code\":\"bad_json\"")
+
+    let r_conflict = ucan_verify_json("{\"now\":200,\"denySignatures\":true,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk_json,\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_conflict.contains("\"valid\":false") && r_conflict.contains("\"code\":\"bad_json\"")
+
+    let r_deny_struct = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"denySignatures\":true,\"sigMode\":\"structural\",\"chain\":[$t1_nosig]}")
+    assert r_deny_struct.contains("\"valid\":false") && r_deny_struct.contains("\"verifierMode\":\"deny_all\"")
+
+    let r_deny_mode = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"sigMode\":\"deny\",\"chain\":[$t1_nosig]}")
+    assert r_deny_mode.contains("\"valid\":false") && r_deny_mode.contains("\"verifierMode\":\"deny_all\"")
+
+    let r_no_tk = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_no_tk.contains("\"valid\":false") && r_no_tk.contains("\"code\":\"bad_json\"") && r_no_tk.contains("\"cryptographicVerification\":false")
+
+    let r_empty_tk = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{},\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_empty_tk.contains("\"valid\":false") && r_empty_tk.contains("\"code\":\"bad_json\"")
+
+    let r_dup_tk = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{\"did:key:root\":\"$pk_root\",\"did:key:root\":\"$pk_a\"},\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_dup_tk.contains("\"valid\":false") && r_dup_tk.contains("\"code\":\"bad_json\"")
+
+    let r_bad_tk_val = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{\"did:key:root\":123},\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_bad_tk_val.contains("\"valid\":false") && r_bad_tk_val.contains("\"code\":\"bad_json\"")
+
+    let r_bad_tk_hex = ucan_verify_json("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{\"did:key:root\":\"${std.text.ascii_upper_str(pk_root)}\"},\"trustedRoots\":$tr_json,\"chain\":[$t1_json]}")
+    assert r_bad_tk_hex.contains("\"valid\":false") && r_bad_tk_hex.contains("\"code\":\"bad_json\"")
+
+    // 65 distinct entries in trustedKeys rejected
+    let tk65 = std.bytes.Bytes.with_capacity(6144u64)
+    tk65.push_str("{\"now\":200,\"sigMode\":\"ed25519\",\"trustedKeys\":{")
+    let ki: u64 = 0u64
+    while ki < 65u64 {
+        if ki > 0u64 { tk65.push_byte(44u8) }
+        let buf32: [u8; 32] = [0u8; 32]
+        buf32[0u64] = ki.to_u8()
+        let kh = std.enc.hex_32(buf32)
+        tk65.push_str("\"k$ki\":\"$kh\"")
+        ki += 1u64
+    }
+    tk65.push_str("},\"trustedRoots\":[\"k0\"],\"chain\":[$t1_json]}")
+    let r_tk65 = ucan_verify_json(tk65.view_of())
+    assert r_tk65.contains("\"valid\":false") && r_tk65.contains("\"code\":\"bad_json\"")
+}
+
+test "verify_property_ucan_ed25519_rejects_tampered_nonce_and_wrong_key" {
+    let seed_a = ucan_seed_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let seed_b = ucan_seed_from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pk_a = ed25519_public_hex(seed_a)
+    let pk_b = ed25519_public_hex(seed_b)
+
+    verify.property(.{ seed: 202622u64, trials: 24u64, name: "ucan_ed25519_soundness" }) { mut t =>
+        let n = t.pick(10000u64)
+        let tok = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:a",
+            aud: "did:key:b",
+            nbf: 100u64,
+            exp: 500u64,
+            nonce: "p-$n",
+            caps: [Capability { scheme: "fs", action: "read", resource: "/repo/f$n" }],
+            sig: "",
+        }
+        let sig = ed25519_sign_token(seed_a, tok)
+        tok.sig = sig.clone()
+        let tampered = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:a",
+            aud: "did:key:b",
+            nbf: 100u64,
+            exp: 500u64,
+            nonce: "p-${n + 1u64}",
+            caps: [Capability { scheme: "fs", action: "read", resource: "/repo/f$n" }],
+            sig: sig.clone(),
+        }
+        let good_keys: std.Map<str, str> = std.Map.new()
+        good_keys.insert("did:key:a", pk_a.clone())
+        let wrong_keys: std.Map<str, str> = std.Map.new()
+        wrong_keys.insert("did:key:a", pk_b.clone())
+        let c_good: Vec<UcanToken> = [tok]
+        let c_tamp: Vec<UcanToken> = [tampered]
+        let ok_good = provide { Ed25519SigCap(good_keys) } {
+            (try verify_delegation_chain(c_good.view_of(), 200u64, [])).is_ok()
+        }
+        let err_tamp = provide { Ed25519SigCap(good_keys) } {
+            (try verify_delegation_chain(c_tamp.view_of(), 200u64, [])).is_err()
+        }
+        let err_wrong = provide { Ed25519SigCap(wrong_keys) } {
+            (try verify_delegation_chain(c_good.view_of(), 200u64, [])).is_err()
+        }
+        ok_good && err_tamp && err_wrong
+    }
+}
+

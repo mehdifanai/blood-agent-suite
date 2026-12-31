@@ -65,6 +65,17 @@ try {
     },
   };
 
+  const edUcan = crypto.generateKeyPairSync("ed25519");
+  const edIntoto = crypto.generateKeyPairSync("ed25519");
+  const pubHex = (kp) => kp.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  const edTok = { version: "1.0.0", iss: "did:key:root", aud: "did:key:a", nbf: 100, exp: 500, nonce: "s-ed1", caps: ["fs:read:/repo/**"] };
+  const edTokPayload = Buffer.from(
+    `UCANv1 ${edTok.version.length}:${edTok.version} ${edTok.iss.length}:${edTok.iss} ${edTok.aud.length}:${edTok.aud} ${edTok.nbf}..${edTok.exp} ${edTok.nonce.length}:${edTok.nonce} 2:fs/4:read/8:/repo/**,`,
+    "utf8",
+  );
+  edTok.sig = `ed25519:${crypto.sign(null, edTokPayload, edUcan.privateKey).toString("hex")}`;
+  const edIntotoSig = crypto.sign(null, pae, edIntoto.privateKey).toString("base64");
+
   const results = [];
   for (const [cmd, obj] of Object.entries(fixtures)) {
     const raw = JSON.stringify(obj);
@@ -76,12 +87,54 @@ try {
     results.push([cmd, ok]);
   }
 
+  // v0.2.0 Ed25519 accept & tamper-reject checks via native CLI
+  const ucanEdOk = JSON.parse(execFileSync(binPath, ["ucan"], {
+    input: JSON.stringify({ now: 200, sigMode: "ed25519", trustedKeys: { "did:key:root": pubHex(edUcan) }, trustedRoots: ["did:key:root"], chain: [edTok] }),
+    encoding: "utf8",
+  }));
+  const ucanEdBad = JSON.parse(execFileSync(binPath, ["ucan"], {
+    input: JSON.stringify({ now: 200, sigMode: "ed25519", trustedKeys: { "did:key:root": pubHex(edUcan) }, trustedRoots: ["did:key:root"], chain: [{ ...edTok, nonce: "tampered" }] }),
+    encoding: "utf8",
+  }));
+  const ucanEdUntrusted = JSON.parse(execFileSync(binPath, ["ucan"], {
+    input: JSON.stringify({ now: 200, sigMode: "ed25519", trustedKeys: { "did:key:root": pubHex(edUcan), "did:key:other": pubHex(edIntoto) }, trustedRoots: ["did:key:other"], chain: [edTok] }),
+    encoding: "utf8",
+  }));
+  results.push(["ucan_ed25519_ok", ucanEdOk.valid === true && ucanEdOk.cryptographicVerification === true && ucanEdOk.rootIssuer === "did:key:root"]);
+  results.push(["ucan_ed25519_tampered_rejected", ucanEdBad.valid === false && ucanEdBad.error?.code === "signature_rejected" && ucanEdBad.cryptographicVerification === false]);
+  results.push(["ucan_ed25519_untrusted_root_rejected", ucanEdUntrusted.valid === false && ucanEdUntrusted.error?.code === "untrusted_root" && ucanEdUntrusted.cryptographicVerification === false]);
+
+  const intotoEdOk = JSON.parse(execFileSync(binPath, ["intoto"], {
+    input: JSON.stringify({
+      sigMode: "ed25519",
+      trustedKeys: { "k-ed": pubHex(edIntoto) },
+      dsseEnvelope: { payloadType: ptype, payload: Buffer.from(stmt).toString("base64"), signatures: [{ keyid: "k-ed", sig: edIntotoSig }] },
+      tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: sha }],
+      artifactText: artifact,
+      policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 },
+    }),
+    encoding: "utf8",
+  }));
+  const intotoEdBad = JSON.parse(execFileSync(binPath, ["intoto"], {
+    input: JSON.stringify({
+      sigMode: "ed25519",
+      trustedKeys: { "k-ed": pubHex(edIntoto) },
+      dsseEnvelope: { payloadType: ptype, payload: Buffer.from(stmt.replace("smoke-1", "smoke-2")).toString("base64"), signatures: [{ keyid: "k-ed", sig: edIntotoSig }] },
+      tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: sha }],
+      artifactText: artifact,
+      policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 },
+    }),
+    encoding: "utf8",
+  }));
+  results.push(["intoto_ed25519_ok", intotoEdOk.verified === true && intotoEdOk.cryptographicVerification === true]);
+  results.push(["intoto_ed25519_tampered_rejected", intotoEdBad.verified === false && intotoEdBad.error?.code === "signature_rejected"]);
+
   const failed = results.filter(([, ok]) => !ok).map(([n]) => n);
   if (failed.length > 0) {
     console.error(`[FAIL] agent_suite_cli smoke failed: ${failed.join(", ")}`);
     process.exit(1);
   }
-  console.log(`[PASS] agent_suite_cli native smoke: ${results.length}/${results.length} subcommands (stdin + file)`);
+  console.log(`[PASS] agent_suite_cli native smoke: ${results.length}/${results.length} checks (6 subcommands stdin + file, Ed25519 accept/reject)`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

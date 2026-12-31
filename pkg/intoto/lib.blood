@@ -6,12 +6,17 @@ namespace blood_intoto
 // deny-by-default Sigstore Bundle structural policy evaluator over
 // `VerifySigCap` / `TransparencyLogCap` algebraic effects.
 //
-// SECURITY NOTE: `StructuralSigCap` and `StructuralLogCap` perform
-// NON-CRYPTOGRAPHIC structural checks only. Callers MUST provide audited
-// cryptographic verifier layers (e.g. `crypto.awslc` / WebCrypto) for
-// production signature and Rekor/CT log verification.
+// SECURITY NOTE: `Ed25519SigCap` (`sigMode: "ed25519"`) uses Blood `v0.0.28`
+// pure-Blood `std.crypto` RFC 8032 Ed25519 (zero FFI, `caps: []`; upstream
+// marks `std.crypto` pre-alpha/unaudited). `ed25519_sign_dsse_b64` is a
+// test/demo helper taking raw seeds on unaudited `std.crypto` (not a hardened
+// production signer). `keyid` strings are opaque labels bound solely via
+// `trustedKeys`. `StructuralSigCap` and `StructuralLogCap` perform
+// NON-CRYPTOGRAPHIC structural checks only; `TransparencyLogCap` remains
+// structural-only even when `sigMode: "ed25519"`. Supply audited cryptographic
+// verifier and Rekor/CT log layers for production supply-chain authentication.
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const INTOTO_PAYLOAD_TYPE: str = "application/vnd.in-toto+json"
 pub const INTOTO_STATEMENT_V1: str = "https://in-toto.io/Statement/v1"
 pub const SLSA_PROVENANCE_V1: str = "https://slsa.dev/provenance/v1"
@@ -131,6 +136,7 @@ pub fn intoto_error_detail(e: IntotoError) -> str {
 
 pub service VerifySigCap {
     fn verify(key_id: str, pae: [u8], sig_b64: str) -> bool
+    fn signer_identity(key_id: str) -> str
     fn mode_label() -> str
     fn is_cryptographic() -> bool
 }
@@ -144,6 +150,7 @@ pub service TransparencyLogCap {
 /// Deny-by-default fail-closed stub: rejects every signature (no cryptographic verification performed).
 pub layer DenyAllSigCap: VerifySigCap {
     fn verify(_key_id: str, _pae: [u8], _sig_b64: str) -> bool { false }
+    fn signer_identity(_key_id: str) -> str { "" }
     fn mode_label() -> str { "deny_all" }
     fn is_cryptographic() -> bool { false }
 }
@@ -167,6 +174,7 @@ pub layer StructuralSigCap: VerifySigCap {
         let got_hex = std.enc.hex_str(decoded.view_of())
         std.crypto.ct_eq(std.bytes.of_str(exp_hex).view_of(), std.bytes.of_str(got_hex).view_of())
     }
+    fn signer_identity(key_id: str) -> str { key_id.clone() }
     fn mode_label() -> str { "structural_non_cryptographic" }
     fn is_cryptographic() -> bool { false }
 }
@@ -179,6 +187,89 @@ pub layer StructuralLogCap: TransparencyLogCap {
     }
     fn mode_label() -> str { "structural_non_cryptographic" }
     fn is_cryptographic() -> bool { false }
+}
+
+/// Strictly decodes a 64-character lowercase hex string into 32 bytes.
+pub fn decode_hex_32(hex_s: str) -> Option<[u8; 32]> {
+    if hex_s.len() != 64u64 || !std.enc.is_lower_hex(hex_s) {
+        return .None
+    }
+    let decoded = std.enc.hex_decode_vec(hex_s) catch {
+        std.Malformed { .. } => return .None
+    }
+    if decoded.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = decoded[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Derives the lowercase 64-hex RFC 8032 Ed25519 public key from a 32-byte seed.
+pub fn ed25519_public_hex(seed: [u8; 32]) -> str {
+    std.enc.hex_32(std.crypto.ed25519_public(seed))
+}
+
+/// TEST/DEMO helper taking raw 32-byte seeds on unaudited `std.crypto`
+/// (not a hardened production signer). Signs `encode_dsse_pae(payload_type, body)`
+/// with RFC 8032 Ed25519 and returns standard RFC 4648 base64 of the 64-byte signature.
+pub fn ed25519_sign_dsse_b64(seed: [u8; 32], payload_type: str, body: [u8]) -> str {
+    let pae = encode_dsse_pae(payload_type, body)
+    let sig = std.crypto.ed25519_sign_bytes(seed, pae.view_of())
+    std.enc.base64_str(sig[0u64..64u64], .Standard)
+}
+
+priv fn decode_ed25519_b64_64(b64_s: str) -> Option<Vec<u8>> {
+    if b64_s.len() != 88u64 || !b64_s.ends_with("==") {
+        return .None
+    }
+    let decoded = std.enc.base64_decode_vec(b64_s, .Standard) catch {
+        std.Malformed { .. } => return .None
+    }
+    if decoded.len() != 64u64 {
+        return .None
+    }
+    if std.enc.base64_str(decoded.view_of(), .Standard) != b64_s {
+        return .None
+    }
+    .Some(move decoded)
+}
+
+/// Pure-Blood RFC 8032 Ed25519 DSSE signature verifier backed by Blood `v0.0.28`
+/// `std.crypto` (zero FFI, `caps: []`; upstream marks `std.crypto` pre-alpha/unaudited).
+/// Requires `key_id` in `trusted_keys`, valid 64-lowercase-hex public key, and strict
+/// canonical standard-base64-encoded 64-byte Ed25519 signature over DSSE PAE.
+pub layer Ed25519SigCap(trusted_keys: std.Map<str, str>): VerifySigCap {
+    fn verify(key_id: str, pae: [u8], sig_b64: str) -> bool {
+        let pk_hex = match trusted_keys.get_cloned(key_id) {
+            .Some(v) => v
+            .None => return false
+        }
+        let pk = match decode_hex_32(pk_hex) {
+            .Some(k) => k
+            .None => return false
+        }
+        let sig_bytes = match decode_ed25519_b64_64(sig_b64) {
+            .Some(s) => s
+            .None => return false
+        }
+        match std.crypto.ed25519_verify_bytes(pk, pae, sig_bytes.view_of()) {
+            .Valid => true
+            .Invalid => false
+        }
+    }
+    fn signer_identity(key_id: str) -> str {
+        match trusted_keys.get_cloned(key_id) {
+            .Some(v) => v
+            .None => ""
+        }
+    }
+    fn mode_label() -> str { "ed25519_std_crypto_unaudited" }
+    fn is_cryptographic() -> bool { true }
 }
 
 // ============================================================================
@@ -495,14 +586,15 @@ pub fn evaluate_bundle_policy(
     while i < env.signatures.len() {
         let s = env.signatures[i]
         if VerifySigCap.verify(s.keyid, pae.view_of(), s.sig_b64) {
-            let is_dup = if !s.keyid.is_empty() {
-                str_in_list(seen_keyids.view_of(), s.keyid)
+            let ident = VerifySigCap.signer_identity(s.keyid)
+            let is_dup = if !ident.is_empty() {
+                str_in_list(seen_keyids.view_of(), ident)
             } else {
                 str_in_list(seen_sigs.view_of(), s.sig_b64)
             }
             if !is_dup {
-                if !s.keyid.is_empty() {
-                    seen_keyids.push(s.keyid.clone())
+                if !ident.is_empty() {
+                    seen_keyids.push(ident)
                 } else {
                     seen_sigs.push(s.sig_b64.clone())
                 }
@@ -586,6 +678,28 @@ priv fn read_str_list(c: std.json.Cursor, key: str) -> Vec<str> {
     out
 }
 
+priv fn current_intoto_mode(deny_mode: bool, sig_mode: str) -> str {
+    if deny_mode || sig_mode == "deny" {
+        "deny_all"
+    } else if sig_mode == "ed25519" {
+        "ed25519_std_crypto_unaudited"
+    } else {
+        "structural_non_cryptographic"
+    }
+}
+
+priv fn intoto_warning_for_mode(ok: bool, mode: str) -> str {
+    match mode {
+        "ed25519_std_crypto_unaudited" => if ok {
+            "DSSE signature verified via Blood v0.0.28 std.crypto Ed25519 (zero FFI, caps: [], upstream pre-alpha/unaudited); TransparencyLogCap remains structural-only."
+        } else {
+            "Ed25519 mode uses Blood v0.0.28 std.crypto (pre-alpha/unaudited) and structural TransparencyLogCap; verification failed."
+        }
+        "deny_all" => "Deny-all verifier active; all signatures and transparency log entries rejected."
+        _ => "Structural evaluator only; use sigMode:\"ed25519\" (std.crypto, unaudited) or audited crypto layers over VerifySigCap/TransparencyLogCap in production."
+    }
+}
+
 priv fn write_intoto_verdict(
     ok: bool,
     pae_len: u64,
@@ -600,6 +714,8 @@ priv fn write_intoto_verdict(
     err_detail: str,
     mut out: std.bytes.Bytes,
 ) {
+    let effective_crypto = ok && crypto
+    let tlog_mode = if verifier_mode == "deny_all" { "deny_all" } else { "structural_non_cryptographic" }
     out.push_str("{\"protocol\":\"dsse-intoto-slsa-v1\",\"verified\":")
     out.push_str(if ok { "true" } else { "false" })
     out.push_str(",\"paeLength\":")
@@ -616,9 +732,12 @@ priv fn write_intoto_verdict(
     out.push_u64(sigs_verified)
     out.push_str(",\"verifierMode\":")
     std.json.push_str(mut out, verifier_mode)
+    out.push_str(",\"tlogVerifierMode\":")
+    std.json.push_str(mut out, tlog_mode)
     out.push_str(",\"cryptographicVerification\":")
-    out.push_str(if crypto { "true" } else { "false" })
-    out.push_str(",\"warning\":\"Structural evaluator only; supply audited crypto layers over VerifySigCap/TransparencyLogCap in production.\"")
+    out.push_str(if effective_crypto { "true" } else { "false" })
+    out.push_str(",\"warning\":")
+    std.json.push_str(mut out, intoto_warning_for_mode(ok, verifier_mode))
     if err_code.is_empty() {
         out.push_str(",\"error\":null}")
     } else {
@@ -630,8 +749,50 @@ priv fn write_intoto_verdict(
     }
 }
 
+priv fn parse_intoto_trusted_keys(c: std.json.Cursor) -> std.Map<str, str> fails { IntotoError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid trustedKeys field" } }
+    if k != .Object {
+        fail .BadJson { detail: "trustedKeys must be a JSON object" }
+    }
+    let out: std.Map<str, str> = std.Map.new()
+    let seen: Vec<str> = []
+    let seen_pks: Vec<str> = []
+    let it = c
+    let count: u64 = 0u64
+    loop {
+        let next_opt = it.next_field() catch { std.json.Bad { .. } => fail .BadJson { detail: "malformed trustedKeys entry" } }
+        let .Some(f) = next_opt else { break }
+        if count >= 64u64 {
+            fail .BadJson { detail: "trustedKeys exceeds maximum limit of 64" }
+        }
+        let tk = f.key_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid trustedKeys key" } }
+        if tk.is_empty() {
+            fail .BadJson { detail: "trustedKeys key must not be empty" }
+        }
+        if str_in_list(seen.view_of(), tk) {
+            fail .BadJson { detail: "duplicate key in trustedKeys: $tk" }
+        }
+        seen.push(tk.clone())
+        let pk_hex = parse_intoto_str(f.value, "trustedKeys value")?
+        if decode_hex_32(pk_hex) is .None {
+            fail .BadJson { detail: "trustedKeys value for '$tk' must be 64 lowercase hex chars" }
+        }
+        if str_in_list(seen_pks.view_of(), pk_hex) {
+            fail .BadJson { detail: "duplicate public key value in trustedKeys for '$tk'" }
+        }
+        seen_pks.push(pk_hex.clone())
+        out.insert(move tk, move pk_hex)
+        count += 1u64
+    }
+    out
+}
+
 /// JSON entrypoint accepting:
-/// `{"dsseEnvelope":{...},"tlogEntries":[...],"artifactText":"...","policy":{"allowedBuilders":[...],"allowedBuildTypes":[...],"requireTlog":true,"minSignatures":1},"denyByDefault":false}`.
+/// `{"dsseEnvelope":{...},"tlogEntries":[...],"artifactText":"...","sigMode":"structural|ed25519|deny","trustedKeys":{"k1":"<64-hex>"},"policy":{"allowedBuilders":[...],"allowedBuildTypes":[...],"requireTlog":true,"minSignatures":1},"denyByDefault":false}`.
+/// - `trustedKeys` is rejected with `bad_json` whenever `sigMode != "ed25519"` (prevents silent downgrade).
+/// - Combining `denyByDefault: true` with `sigMode: "ed25519"` is rejected with `bad_json`.
+/// - Combining `denyByDefault: true` with default/`"structural"`/`"deny"` honors fail-closed `DenyAllSigCap` + `DenyAllLogCap`.
+/// - `TransparencyLogCap` remains `StructuralLogCap` (structural-only) even in `sigMode: "ed25519"`.
 pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     let cur = try { validate_root_obj(input)? } catch {
         e => {
@@ -644,6 +805,9 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     let has_artifact = false
     let artifact_text = ""
     let deny_mode = false
+    let sig_mode = "structural"
+    let has_trusted_keys = false
+    let trusted_keys: std.Map<str, str> = std.Map.new()
     let has_policy = false
     let policy_cur: Option<std.json.Cursor> = .None
     let has_tlog = false
@@ -653,19 +817,19 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     loop {
         let next_opt = root_it.next_field() catch {
             std.json.Bad { .. } => {
-                write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed JSON field", mut out)
+                write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "malformed JSON field", mut out)
                 return
             }
         }
         let .Some(f) = next_opt else { break }
         let fk = f.key_str() catch {
             std.json.Bad { .. } => {
-                write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid field key", mut out)
+                write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "invalid field key", mut out)
                 return
             }
         }
         if str_in_list(seen_root.view_of(), fk) {
-            write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "duplicate key: $fk", mut out)
+            write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "duplicate key: $fk", mut out)
             return
         }
         seen_root.push(fk.clone())
@@ -674,17 +838,17 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             "dsseEnvelope" => {
                 let ek = vc.kind() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid dsseEnvelope field", mut out)
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "invalid dsseEnvelope field", mut out)
                         return
                     }
                 }
                 if ek != .Object {
-                    write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "dsseEnvelope must be an object", mut out)
+                    write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "dsseEnvelope must be an object", mut out)
                     return
                 }
                 let er = vc.raw() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid dsseEnvelope raw bytes", mut out)
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "invalid dsseEnvelope raw bytes", mut out)
                         return
                     }
                 }
@@ -694,7 +858,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             "artifactText" => {
                 artifact_text = try { parse_intoto_str(vc, "artifactText")? } catch {
                     e => {
-                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, intoto_error_code(e), intoto_error_detail(e), mut out)
                         return
                     }
                 }
@@ -703,20 +867,42 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             "denyByDefault" => {
                 deny_mode = try { parse_intoto_bool(vc, "denyByDefault")? } catch {
                     e => {
-                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, intoto_error_code(e), intoto_error_detail(e), mut out)
                         return
                     }
                 }
             }
+            "sigMode" => {
+                let sm = try { parse_intoto_str(vc, "sigMode")? } catch {
+                    e => {
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                        return
+                    }
+                }
+                if sm != "structural" && sm != "ed25519" && sm != "deny" {
+                    write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "unknown sigMode '$sm' (expected structural, ed25519, or deny)", mut out)
+                    return
+                }
+                sig_mode = sm
+            }
+            "trustedKeys" => {
+                trusted_keys = try { parse_intoto_trusted_keys(vc)? } catch {
+                    e => {
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                        return
+                    }
+                }
+                has_trusted_keys = true
+            }
             "policy" => {
                 let pk = vc.kind() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid policy field", mut out)
+                        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "invalid policy field", mut out)
                         return
                     }
                 }
                 if pk != .Object {
-                    write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, "bad_json", "policy must be an object", mut out)
+                    write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "policy must be an object", mut out)
                     return
                 }
                 policy_cur = .Some(vc)
@@ -729,17 +915,27 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             _ => {}
         }
     }
+    if deny_mode && sig_mode == "ed25519" {
+        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "deny_all", false, "bad_json", "cannot combine denyByDefault:true with sigMode:'ed25519'", mut out)
+        return
+    }
+    if has_trusted_keys && sig_mode != "ed25519" {
+        write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, current_intoto_mode(deny_mode, sig_mode), false, "bad_json", "trustedKeys is only valid when sigMode is 'ed25519'", mut out)
+        return
+    }
+    let effective_deny = deny_mode || sig_mode == "deny"
+    let mode_now = current_intoto_mode(deny_mode, sig_mode)
     let env_raw = if has_env_field { env_raw_buf.view_of() } else { input }
     let env = try { parse_dsse_envelope(env_raw)? } catch {
         e => {
-            write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            write_intoto_verdict(false, 0u64, "", "", "", false, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
             return
         }
     }
     let pae_len = encode_dsse_pae(env.payload_type, env.payload_bytes.view_of()).len()
     let stmt = try { parse_slsa_statement(env.payload_bytes.view_of())? } catch {
         e => {
-            write_intoto_verdict(false, pae_len, "", "", "", false, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            write_intoto_verdict(false, pae_len, "", "", "", false, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
             return
         }
     }
@@ -756,19 +952,19 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             loop {
                 let pnext = pit.next_field() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid policy field", mut out)
+                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "invalid policy field", mut out)
                         return
                     }
                 }
                 let .Some(pf) = pnext else { break }
                 let pfk = pf.key_str() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid policy key", mut out)
+                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "invalid policy key", mut out)
                         return
                     }
                 }
                 if str_in_list(pseen.view_of(), pfk) {
-                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "duplicate key in policy: $pfk", mut out)
+                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "duplicate key in policy: $pfk", mut out)
                     return
                 }
                 pseen.push(pfk.clone())
@@ -778,7 +974,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                     "requireTlog" => {
                         require_tlog = try { parse_intoto_bool(pf.value, "policy.requireTlog")? } catch {
                             e => {
-                                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
                                 return
                             }
                         }
@@ -786,7 +982,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                     "minSignatures" => {
                         min_sigs = try { parse_intoto_u64(pf.value, "policy.minSignatures")? } catch {
                             e => {
-                                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
                                 return
                             }
                         }
@@ -801,12 +997,12 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         if tlog_cur is .Some(tarr) {
             let tk = tarr.kind() catch {
                 std.json.Bad { .. } => {
-                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid tlogEntries field", mut out)
+                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "invalid tlogEntries field", mut out)
                     return
                 }
             }
             if tk != .Array {
-                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "tlogEntries must be an array", mut out)
+                write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "tlogEntries must be an array", mut out)
                 return
             }
             let it = tarr
@@ -814,23 +1010,23 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             loop {
                 let el = it.next_elem() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed tlogEntries item", mut out)
+                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "malformed tlogEntries item", mut out)
                         return
                     }
                 }
                 let .Some(tc) = el else { break }
                 if i >= 16u64 {
-                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "tlogEntries exceeds maximum limit of 16", mut out)
+                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "tlogEntries exceeds maximum limit of 16", mut out)
                     return
                 }
                 let tck = tc.kind() catch {
                     std.json.Bad { .. } => {
-                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed tlog entry", mut out)
+                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "malformed tlog entry", mut out)
                         return
                     }
                 }
                 if tck != .Object {
-                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "tlog entry must be an object", mut out)
+                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "tlog entry must be an object", mut out)
                     return
                 }
                 let lid = ""
@@ -842,19 +1038,19 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                 loop {
                     let tnext = tit.next_field() catch {
                         std.json.Bad { .. } => {
-                            write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed tlog field", mut out)
+                            write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "malformed tlog field", mut out)
                             return
                         }
                     }
                     let .Some(tf) = tnext else { break }
                     let tfk = tf.key_str() catch {
                         std.json.Bad { .. } => {
-                            write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid tlog key", mut out)
+                            write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "invalid tlog key", mut out)
                             return
                         }
                     }
                     if str_in_list(tseen.view_of(), tfk) {
-                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "duplicate key in tlog entry: $tfk", mut out)
+                        write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "duplicate key in tlog entry: $tfk", mut out)
                         return
                     }
                     tseen.push(tfk.clone())
@@ -862,7 +1058,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                         "logId" => {
                             lid = try { parse_intoto_str(tf.value, "tlog entry logId")? } catch {
                                 e => {
-                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
                                     return
                                 }
                             }
@@ -870,7 +1066,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                         "integratedTime" => {
                             ts = try { parse_intoto_u64(tf.value, "tlog entry integratedTime")? } catch {
                                 e => {
-                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
                                     return
                                 }
                             }
@@ -879,7 +1075,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                         "bodySha256" => {
                             bsha = try { parse_intoto_str(tf.value, "tlog entry bodySha256")? } catch {
                                 e => {
-                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+                                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, intoto_error_code(e), intoto_error_detail(e), mut out)
                                     return
                                 }
                             }
@@ -888,7 +1084,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                     }
                 }
                 if !has_ts {
-                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, "structural_non_cryptographic", false, "bad_json", "tlog entry integratedTime is required and must be unsigned integer", mut out)
+                    write_intoto_verdict(false, pae_len, "", "", artifact_sha, artifact_checked, 0u64, mode_now, false, "bad_json", "tlog entry integratedTime is required and must be unsigned integer", mut out)
                     return
                 }
                 tlog.push(TlogEntry { log_id: lid, integrated_time: ts, body_sha256: bsha })
@@ -903,12 +1099,24 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         min_signatures: min_sigs,
         expected_artifact_sha256: artifact_sha.clone(),
     }
-    if deny_mode {
+    if effective_deny {
         provide { DenyAllSigCap, DenyAllLogCap } {
             let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), pol)
             match v {
                 .Ok(ns) => write_intoto_verdict(true, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, ns, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
-                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), intoto_error_code(e), intoto_error_detail(e), mut out)
+                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, VerifySigCap.mode_label(), false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            }
+        }
+    } else if sig_mode == "ed25519" {
+        if !has_trusted_keys || trusted_keys.len() == 0u64 {
+            write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, "ed25519_std_crypto_unaudited", false, "bad_json", "sigMode:'ed25519' requires a non-empty trustedKeys map", mut out)
+            return
+        }
+        provide { Ed25519SigCap(trusted_keys), StructuralLogCap } {
+            let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), pol)
+            match v {
+                .Ok(ns) => write_intoto_verdict(true, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, ns, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
+                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, VerifySigCap.mode_label(), false, intoto_error_code(e), intoto_error_detail(e), mut out)
             }
         }
     } else {
@@ -916,7 +1124,7 @@ pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), pol)
             match v {
                 .Ok(ns) => write_intoto_verdict(true, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, ns, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
-                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), intoto_error_code(e), intoto_error_detail(e), mut out)
+                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, artifact_checked, 0u64, VerifySigCap.mode_label(), false, intoto_error_code(e), intoto_error_detail(e), mut out)
             }
         }
     }
