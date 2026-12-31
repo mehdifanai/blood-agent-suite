@@ -1,0 +1,177 @@
+namespace blood_statechart
+
+priv fn sample_workflow() -> Statechart {
+    Statechart {
+        name: "order",
+        initial: "idle",
+        states: [
+            StateNode { id: "idle", kind: .Atomic, parent: "", initial: "", on_entry: ["enter_idle"], on_exit: ["exit_idle"] },
+            StateNode { id: "active", kind: .Compound, parent: "", initial: "fetch", on_entry: ["enter_active"], on_exit: ["exit_active"] },
+            StateNode { id: "fetch", kind: .Atomic, parent: "active", initial: "", on_entry: ["enter_fetch"], on_exit: [] },
+            StateNode { id: "verify", kind: .Atomic, parent: "active", initial: "", on_entry: ["enter_verify"], on_exit: [] },
+            StateNode { id: "hist", kind: .History, parent: "active", initial: "fetch", on_entry: [], on_exit: [] },
+            StateNode { id: "paused", kind: .Atomic, parent: "", initial: "", on_entry: ["enter_paused"], on_exit: [] },
+            StateNode { id: "done", kind: .Final, parent: "", initial: "", on_entry: ["enter_done"], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "idle", event: "START", target: "active", guard: "authorized == true", actions: ["log_start"] },
+            Transition { source: "fetch", event: "NEXT", target: "verify", guard: "", actions: [] },
+            Transition { source: "active", event: "PAUSE", target: "paused", guard: "", actions: ["log_pause"] },
+            Transition { source: "paused", event: "RESUME", target: "hist", guard: "", actions: ["log_resume"] },
+            Transition { source: "verify", event: "COMPLETE", target: "done", guard: "", actions: ["log_done"] },
+        ],
+    }
+}
+
+test "statechart_hierarchy_history_and_actions" {
+    let chart = sample_workflow()
+    let ctx: Vec<ContextVar> = [ContextVar { key: "authorized", val: "true" }]
+    let (cfg, init_actions) = initial_config(chart, ctx.view_of())
+    assert init_actions.len() == 1u64 && init_actions[0u64] == "enter_idle"
+
+    let s1 = step_statechart(chart, cfg, "START")
+    assert s1.taken
+    assert str_contains(s1.config.active.view_of(), "active")
+    assert str_contains(s1.config.active.view_of(), "fetch")
+
+    let s2 = step_statechart(chart, s1.config, "NEXT")
+    assert s2.taken
+    assert str_contains(s2.config.active.view_of(), "verify")
+
+    let s3 = step_statechart(chart, s2.config, "PAUSE")
+    assert s3.taken
+    assert str_contains(s3.config.active.view_of(), "paused")
+
+    let s4 = step_statechart(chart, s3.config, "RESUME")
+    assert s4.taken
+    // Shallow history restores `verify`, NOT initial `fetch`!
+    assert str_contains(s4.config.active.view_of(), "verify")
+
+    let s5 = step_statechart(chart, s4.config, "COMPLETE")
+    assert s5.taken && s5.config.is_done
+}
+
+test "statechart_model_checker_detects_deadlock_and_invariant_violation" {
+    let bad = Statechart {
+        name: "buggy",
+        initial: "s0",
+        states: [
+            StateNode { id: "s0", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "s1", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "trap", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "orphan", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "s0", event: "GO", target: "s1", guard: "", actions: [] },
+            Transition { source: "s1", event: "FAIL", target: "trap", guard: "", actions: [] },
+        ],
+    }
+    let rep = model_check(bad, [], "!active:trap", 64u64, 10u64, false)
+    assert !rep.ok
+    assert rep.deadlocks.len() == 1u64
+    assert rep.deadlocks[0u64] == "trap"
+    assert rep.unreachable.len() == 1u64
+    assert rep.unreachable[0u64] == "orphan"
+    assert rep.invariant_violated
+    assert rep.violation_trace.len() == 2u64
+}
+
+test "verify_property_statechart_counterexample_replays_cleanly" {
+    let chart = Statechart {
+        name: "loop",
+        initial: "a",
+        states: [
+            StateNode { id: "a", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "b", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "bad", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "a", event: "E1", target: "b", guard: "", actions: [] },
+            Transition { source: "b", event: "E2", target: "bad", guard: "", actions: [] },
+            Transition { source: "bad", event: "END", target: "bad", guard: "", actions: [] },
+        ],
+    }
+    verify.property(.{ seed: 202641u64, trials: 40u64, name: "statechart_replay_deterministic" }) { mut t =>
+        let use_dfs = t.pick(2u64) == 1u64
+        let rep = model_check(chart, [], "!active:bad", 64u64, 8u64, use_dfs)
+        let (cfg, _) = initial_config(chart, [])
+        let i: u64 = 0u64
+        while i < rep.violation_trace.len() {
+            cfg = step_statechart(chart, cfg, rep.violation_trace[i]).config
+            i += 1u64
+        }
+        rep.invariant_violated && str_contains(cfg.active.view_of(), "bad") && rep.livelock_found
+    }
+}
+
+test "statechart_parallel_regions_reach_final_when_both_complete" {
+    let par = Statechart {
+        name: "checks",
+        initial: "both",
+        states: [
+            StateNode { id: "both", kind: .Parallel, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "lint_r", kind: .Compound, parent: "both", initial: "lint_run", on_entry: [], on_exit: [] },
+            StateNode { id: "lint_run", kind: .Atomic, parent: "lint_r", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "lint_ok", kind: .Final, parent: "lint_r", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "test_r", kind: .Compound, parent: "both", initial: "test_run", on_entry: [], on_exit: [] },
+            StateNode { id: "test_run", kind: .Atomic, parent: "test_r", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "test_ok", kind: .Final, parent: "test_r", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "lint_run", event: "LINT_PASS", target: "lint_ok", guard: "", actions: [] },
+            Transition { source: "test_run", event: "TEST_PASS", target: "test_ok", guard: "", actions: [] },
+        ],
+    }
+    let (c0, _) = initial_config(par, [])
+    assert !c0.is_done
+    let c1 = step_statechart(par, c0, "LINT_PASS").config
+    assert !c1.is_done
+    let c2 = step_statechart(par, c1, "TEST_PASS").config
+    assert c2.is_done
+}
+
+test "statechart_escapable_cycle_not_livelock_history_key_and_paren_expr" {
+    // 1. Escapable retry cycle: NOT a livelock because work -> done leaves the SCC
+    let retry_json = "{\"name\":\"retry_wf\",\"initial\":\"idle\",\"states\":[{\"id\":\"idle\",\"kind\":\"atomic\"},{\"id\":\"work\",\"kind\":\"atomic\"},{\"id\":\"done\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"idle\",\"event\":\"GO\",\"target\":\"work\"},{\"source\":\"work\",\"event\":\"RETRY\",\"target\":\"idle\"},{\"source\":\"work\",\"event\":\"FINISH\",\"target\":\"done\"}]}"
+    let r1 = statechart_check_json(retry_json)
+    assert r1.contains("\"ok\":true")
+    assert r1.contains("\"livelockFound\":false")
+
+    // 2. Self-loop with exit: NOT a livelock
+    let self_exit = "{\"name\":\"self_exit\",\"initial\":\"work\",\"states\":[{\"id\":\"work\",\"kind\":\"atomic\"},{\"id\":\"done\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"work\",\"event\":\"RETRY\",\"target\":\"work\"},{\"source\":\"work\",\"event\":\"DONE\",\"target\":\"done\"}]}"
+    let r2 = statechart_check_json(self_exit)
+    assert r2.contains("\"ok\":true")
+    assert r2.contains("\"livelockFound\":false")
+
+    // 3. True terminal 2-state cycle (no exit): IS a livelock
+    let spin = "{\"name\":\"spin\",\"initial\":\"a\",\"mode\":\"dfs\",\"states\":[{\"id\":\"a\",\"kind\":\"atomic\"},{\"id\":\"b\",\"kind\":\"atomic\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"PING\",\"target\":\"b\"},{\"source\":\"b\",\"event\":\"PONG\",\"target\":\"a\"}]}"
+    let r3 = statechart_check_json(spin)
+    assert r3.contains("\"ok\":false")
+    assert r3.contains("\"livelockFound\":true")
+
+    // 4. Shallow history distinguishes paused(h=step1) vs paused(h=step2) (8 exact SCXML (active, history) configs)
+    let hist = "{\"name\":\"hist_reach\",\"initial\":\"active\",\"states\":[{\"id\":\"active\",\"kind\":\"compound\",\"initial\":\"step1\"},{\"id\":\"step1\",\"kind\":\"atomic\",\"parent\":\"active\"},{\"id\":\"step2\",\"kind\":\"atomic\",\"parent\":\"active\"},{\"id\":\"h\",\"kind\":\"history\",\"parent\":\"active\",\"initial\":\"step1\"},{\"id\":\"paused\",\"kind\":\"atomic\"},{\"id\":\"done\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"step1\",\"event\":\"PAUSE\",\"target\":\"paused\"},{\"source\":\"step1\",\"event\":\"ADV\",\"target\":\"step2\"},{\"source\":\"step2\",\"event\":\"PAUSE\",\"target\":\"paused\"},{\"source\":\"paused\",\"event\":\"RESUME\",\"target\":\"h\"},{\"source\":\"step2\",\"event\":\"DONE\",\"target\":\"done\"}]}"
+    let r4 = statechart_check_json(hist)
+    assert r4.contains("\"ok\":true")
+    assert r4.contains("\"livelockFound\":false")
+    assert r4.contains("\"statesExplored\":8")
+
+    // Internal transition inside compound state must not overwrite shallow history
+    let wf = sample_workflow()
+    let (wc0, _) = initial_config(wf, [ContextVar { key: "authorized", val: "true" }])
+    let wc1 = step_statechart(wf, wc0, "START").config
+    let wc2 = step_statechart(wf, wc1, "NEXT").config
+    assert wc2.history.len() == 0u64
+
+    // 5. Parenthesized boolean invariant expression
+    let paren = "{\"name\":\"paren_inv\",\"initial\":\"a\",\"states\":[{\"id\":\"a\",\"kind\":\"atomic\"},{\"id\":\"b\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\"}],\"invariant\":\"active:a || !(active:b && active:a)\"}"
+    let r5 = statechart_check_json(paren)
+    assert r5.contains("\"ok\":true")
+    assert r5.contains("\"invariantViolated\":false")
+
+    // 6. Wrong type for maxStates fails closed
+    let bad_ms = statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"maxStates\":\"bad\",\"states\":[{\"id\":\"a\",\"kind\":\"atomic\"}],\"transitions\":[]}")
+    assert bad_ms.contains("\"ok\":false")
+    assert bad_ms.contains("bad_json")
+}
+

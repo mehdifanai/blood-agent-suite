@@ -1,0 +1,165 @@
+namespace blood_agui
+
+test "agui_rfc6902_all_six_ops_and_pointer_escaping" {
+    let input = "{\"state\":{\"a/b\":1,\"~c\":2,\"items\":[\"x\",\"y\"]},\"patch\":[{\"op\":\"test\",\"path\":\"/a~1b\",\"value\":1},{\"op\":\"replace\",\"path\":\"/~0c\",\"value\":20},{\"op\":\"add\",\"path\":\"/items/-\",\"value\":\"z\"},{\"op\":\"copy\",\"from\":\"/items/0\",\"path\":\"/first\"},{\"op\":\"move\",\"from\":\"/items/1\",\"path\":\"/second\"},{\"op\":\"remove\",\"path\":\"/a~1b\"}]}"
+    let res = agui_reduce_json(input)
+    assert res.contains("\"ok\":true")
+    assert res.contains("\"rolledBack\":false")
+    assert res.contains("\"appliedOps\":6")
+    assert res.contains("\"~c\":20")
+    assert res.contains("\"first\":\"x\"")
+    assert res.contains("\"second\":\"y\"")
+    assert !res.contains("\"a/b\"")
+}
+
+test "agui_atomic_rollback_on_failed_test_and_self_child_move" {
+    let input = "{\"state\":{\"role\":\"viewer\",\"count\":1},\"patch\":[{\"op\":\"replace\",\"path\":\"/role\",\"value\":\"admin\"},{\"op\":\"test\",\"path\":\"/count\",\"value\":999}]}"
+    let res = agui_reduce_json(input)
+    assert res.contains("\"ok\":false")
+    assert res.contains("\"rolledBack\":true")
+    assert res.contains("\"failedOpIndex\":1")
+    assert res.contains("\"role\":\"viewer\"")
+    assert !res.contains("\"role\":\"admin\"")
+
+    let bad_move = "{\"state\":{\"a\":{\"b\":1}},\"patch\":[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/b\"}]}"
+    let res2 = agui_reduce_json(bad_move)
+    assert res2.contains("\"ok\":false")
+    assert res2.contains("self_child_move")
+}
+
+test "agui_sse_stream_and_tool_approval_effect" {
+    let sse = "event: message\ndata: {\"type\":\"RUN_STARTED\"}\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"hi \"}\n\ndata: {\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"search\",\"args\":\"{}\"}\n\ndata: {\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"exec_shell\",\"args\":\"{}\"}\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"done\"}\n\ndata: {\"type\":\"RUN_FINISHED\"}\n\n"
+    let events = parse_agui_events_text(sse)
+    assert events.len() == 6u64
+    provide { AllowAllPatchCap, AllowListToolCap("search,lookup") } {
+        let rep = reduce_agui_events(.Obj([]), events.view_of())
+        assert rep.ok
+        assert rep.run_status == "finished"
+        assert rep.transcript == "hi done"
+        assert rep.approved_tools.len() == 1u64
+        assert rep.denied_tools.len() == 1u64
+        assert rep.denied_tools[0u64] == "exec_shell"
+    }
+}
+
+test "verify_property_agui_atomicity_preserves_original_state" {
+    verify.property(.{ seed: 202631u64, trials: 150u64, name: "agui_atomic_rollback" }) { mut t =>
+        let orig_val = t.pick(1000u64)
+        let new_val = orig_val + 1u64 + t.pick(50u64)
+        let orig: JsonVal = .Obj([
+            JsonMember { key: "role", val: .Str("user") },
+            JsonMember { key: "count", val: .Num("$orig_val") },
+        ])
+        let ops: Vec<PatchOp> = [
+            PatchOp { op: "replace", path: "/role", from: "", has_value: true, value: .Str("admin") },
+            PatchOp { op: "replace", path: "/count", from: "", has_value: true, value: .Num("$new_val") },
+            PatchOp { op: "test", path: "/count", from: "", has_value: true, value: .Num("999999") },
+        ]
+        provide { AllowAllPatchCap } {
+            let pr = apply_patch_atomic(orig, ops.view_of())
+            !pr.ok && pr.rolled_back && json_val_eq(pr.state, orig)
+        }
+    }
+}
+
+test "verify_property_agui_prefix_policy_prevents_escalation" {
+    verify.property(.{ seed: 202632u64, trials: 150u64, name: "agui_non_escalation" }) { mut t =>
+        let targets: Vec<str> = ["/role", "/auth/token", "/permissions/admin", "/__proto__/polluted"]
+        let target = targets[t.pick(targets.len())].clone()
+        let orig: JsonVal = .Obj([
+            JsonMember { key: "draft", val: .Str("ok") },
+            JsonMember { key: "role", val: .Str("viewer") },
+        ])
+        let ops: Vec<PatchOp> = [
+            PatchOp { op: "replace", path: "/draft", from: "", has_value: true, value: .Str("updated") },
+            PatchOp { op: "add", path: target, from: "", has_value: true, value: .Str("pwned") },
+        ]
+        provide { PrefixAllowPatchCap("/draft,/messages") } {
+            let pr = apply_patch_atomic(orig, ops.view_of())
+            !pr.ok && pr.rolled_back && pr.error_code == "capability_denied" && json_val_eq(pr.state, orig)
+        }
+    }
+}
+
+test "agui_ndjson_leading_zero_pointer_and_bounds_rollback" {
+    let nd = "{\"type\":\"RUN_STARTED\"}\n{\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"alpha\"}\n{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":{\"items\":[\"a\",\"b\"]}}\n{\"type\":\"STATE_DELTA\",\"delta\":[{\"op\":\"add\",\"path\":\"/items/01\",\"value\":\"bad\"}]}\n"
+    let events = parse_agui_events_text(nd)
+    assert events.len() == 4u64
+    provide { AllowAllPatchCap, AllowAllToolCap } {
+        let rep = reduce_agui_events(.Obj([]), events.view_of())
+        assert !rep.ok
+        assert rep.rolled_back
+        assert rep.error_code == "invalid_pointer"
+    }
+
+    let oob = agui_reduce_json("{\"state\":{\"items\":[\"a\"]},\"patch\":[{\"op\":\"remove\",\"path\":\"/items/5\"}]}")
+    assert oob.contains("\"rolledBack\":true")
+    assert oob.contains("index_out_of_bounds")
+}
+
+test "agui_depth_limit_op_limit_ndjson_data_substr_int64_dup_keys_and_copy_guard" {
+    // 1. MAX_JSON_DEPTH
+    let deep = std.bytes.Bytes.with_capacity(128u64)
+    deep.push_str("{\"state\":")
+    let d: u64 = 0u64
+    while d < MAX_JSON_DEPTH + 4u64 {
+        deep.push_byte(91u8)
+        d += 1u64
+    }
+    deep.push_byte(49u8)
+    let d2: u64 = 0u64
+    while d2 < MAX_JSON_DEPTH + 4u64 {
+        deep.push_byte(93u8)
+        d2 += 1u64
+    }
+    deep.push_str(",\"patch\":[]}")
+    let dres = agui_reduce_json(deep.view_of())
+    assert dres.contains("depth_exceeded")
+
+    // 2. MAX_PATCH_OPS
+    let many = std.bytes.Bytes.with_capacity(10240u64)
+    many.push_str("{\"state\":{\"n\":0},\"patch\":[")
+    let k: u64 = 0u64
+    while k < MAX_PATCH_OPS + 2u64 {
+        if k > 0u64 { many.push_byte(44u8) }
+        many.push_str("{\"op\":\"test\",\"path\":\"/n\",\"value\":0}")
+        k += 1u64
+    }
+    many.push_str("]}")
+    let mres = agui_reduce_json(many.view_of())
+    assert mres.contains("too_many_ops")
+
+    // 3. NDJSON containing literal "data:" substring inside JSON string must not drop lines
+    let nd_data = "{\"type\":\"RUN_STARTED\"}\n{\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"data: 123\"}\n{\"type\":\"RUN_FINISHED\"}\n"
+    let evs = parse_agui_events_text(nd_data)
+    assert evs.len() == 3u64
+    provide { AllowAllPatchCap, AllowAllToolCap } {
+        let rep = reduce_agui_events(.Obj([]), evs.view_of())
+        assert rep.ok && rep.events_processed == 3u64 && rep.transcript == "data: 123" && rep.run_status == "finished"
+    }
+
+    // 4. Duplicate object keys use last-write-wins via f.value
+    let dup = agui_reduce_json("{\"state\":{\"a\":1,\"a\":2},\"patch\":[]}")
+    assert dup.contains("\"a\":2")
+
+    // 5. 64-bit integer test equality does not lose precision through f64
+    let i64_neq = agui_reduce_json("{\"state\":{\"n\":9007199254740992},\"patch\":[{\"op\":\"test\",\"path\":\"/n\",\"value\":9007199254740993}]}")
+    assert i64_neq.contains("\"ok\":false")
+    assert i64_neq.contains("test_failed")
+
+    // 6. copy from outside allowedPrefixes is denied (prevents secret exfiltration)
+    let exfil = agui_reduce_json("{\"state\":{\"auth\":{\"token\":\"secret\"},\"draft\":{}},\"allowedPrefixes\":\"/draft\",\"patch\":[{\"op\":\"copy\",\"from\":\"/auth/token\",\"path\":\"/draft/leak\"}]}")
+    assert exfil.contains("\"ok\":false")
+    assert exfil.contains("capability_denied")
+    assert !exfil.contains("\"leak\"")
+
+    // 7. Empty-key RFC 6901 pointer "/"
+    let empty_key = agui_reduce_json("{\"state\":{\"\":42},\"patch\":[{\"op\":\"test\",\"path\":\"/\",\"value\":42}]}")
+    assert empty_key.contains("\"ok\":true")
+
+    // 8. Non-string allowedPrefixes rejected cleanly
+    let bad_pfx = agui_reduce_json("{\"state\":{},\"allowedPrefixes\":[\"/draft\"],\"patch\":[]}")
+    assert bad_pfx.contains("\"ok\":false")
+    assert bad_pfx.contains("bad_json")
+}
+

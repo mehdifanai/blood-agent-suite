@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none';">
+  <title>blood-agent-suite v0.1.0: 6-Package Zero-Import Blood WASM Studio</title>
+  <meta name="description" content="Interactive zero-import WebAssembly studio for six pure-Blood (caps: []) agent, capability, statechart, and supply-chain packages: DAP 1.68, AG-UI/RFC 6902, UCAN v1, Statechart, in-toto/SLSA v1, and Agent Mesh.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="favicon.svg" alt="" class="brand-mark" width="24" height="24">
+        <span class="brand-name">blood-agent-suite</span>
+        <span class="pill pill-accent">v0.1.0</span>
+        <span class="pill">caps: []</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#studio">Studio</a>
+        <a href="#packages">Packages</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/mehdifanai/blood-agent-suite" rel="noopener noreferrer">GitHub</a>
+        <button type="button" id="theme-toggle" class="btn btn-ghost">Light mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-labelledby="hero-heading">
+      <h1 id="hero-heading">Six Pure-Blood Agent &amp; Verification Engines in Zero-Import WebAssembly</h1>
+      <p class="lead">
+        Workspace bundle on Blood <code>v0.0.28</code> combining DAP 1.68 debugging, AG-UI atomic RFC 6902 state patching, UCAN v1 linear capability attenuation, hierarchical SCXML model checking, DSSE/in-toto/SLSA v1 provenance policy, and an ACP/A2A/AG-UI/DAP mesh loop guard inside one <code>111.2 KiB</code> Brotli WASM module with zero host imports.
+      </p>
+      <div class="status-strip" role="note" aria-label="Execution boundary and cryptographic verification notice">
+        <span class="pill pill-ok" id="wasm-status">loading blood_agent_suite.wasm…</span>
+        <span class="status-copy">
+          0 host imports · 0 network calls · UCAN &amp; in-toto default to non-cryptographic structural verifiers unless callers bind audited crypto layers.
+        </span>
+      </div>
+    </section>
+
+    <section id="studio" class="section" aria-labelledby="studio-heading">
+      <div class="section-head">
+        <h2 id="studio-heading">Interactive 6-Tab WASM Studio</h2>
+        <div class="meta-inline">
+          <span class="pill" id="active-export">dap_dispatch</span>
+          <span class="mono tabular muted" id="latency-readout">n/a</span>
+        </div>
+      </div>
+
+      <div class="studio-shell">
+        <div class="tablist" role="tablist" aria-label="blood-agent-suite packages">
+          <button type="button" class="tab-btn is-active" role="tab" id="tab-dap" aria-selected="true" aria-controls="panel-studio" data-pkg="dap">DAP 1.68</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-agui" aria-selected="false" aria-controls="panel-studio" data-pkg="agui">AG-UI / 6902</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ucan" aria-selected="false" aria-controls="panel-studio" data-pkg="ucan">UCAN v1</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-statechart" aria-selected="false" aria-controls="panel-studio" data-pkg="statechart">Statechart</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-intoto" aria-selected="false" aria-controls="panel-studio" data-pkg="intoto">in-toto / SLSA</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-mesh" aria-selected="false" aria-controls="panel-studio" data-pkg="mesh">Agent Mesh</button>
+        </div>
+
+        <div id="panel-studio" role="tabpanel" aria-labelledby="tab-dap" class="studio-panel">
+          <div class="studio-toolbar">
+            <div class="preset-bar" id="preset-bar" role="group" aria-label="Package presets"></div>
+            <div class="toolbar-actions">
+              <button type="button" id="btn-run" class="btn btn-primary">Run Export</button>
+              <button type="button" id="btn-copy" class="btn btn-ghost">Copy JSON</button>
+            </div>
+          </div>
+
+          <p class="pkg-summary" id="pkg-summary">
+            Strict DAP 1.68 <code>Content-Length</code> framer, typed codecs, algebraic effects (<code>ProcessCap</code>, <code>BreakpointCap</code>, <code>MemoryReadCap</code>, <code>EvalCap</code>), and lifecycle state guard.
+          </p>
+
+          <div class="split-panes">
+            <div class="pane">
+              <div class="pane-head">
+                <label for="studio-input" class="pane-title">JSON / Frame Input</label>
+                <span class="mono tabular muted" id="input-bytes">0 B</span>
+              </div>
+              <textarea id="studio-input" class="code-area" spellcheck="false" aria-label="Package input payload"></textarea>
+            </div>
+
+            <div class="pane pane-right">
+              <div class="pane-head">
+                <span class="pane-title">WASM JSON Output</span>
+                <span class="pill" id="verdict-pill">idle</span>
+              </div>
+              <pre id="studio-output" class="code-output" tabindex="0" aria-live="polite">Select a preset or edit the payload and click Run Export.</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="packages" class="section" aria-labelledby="packages-heading">
+      <h2 id="packages-heading">Workspace Packages (<code>caps: []</code>)</h2>
+      <p class="section-note">
+        Every library package under <code>pkg/*</code> declares <code>caps: []</code>, zero <code>ffi</code>, zero <code>allow_ffi</code>, and <code>pkg/verify</code> property tests.
+      </p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Workspace packages table">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">Package</th>
+              <th scope="col">WASM Export</th>
+              <th scope="col">Key Guarantees</th>
+              <th scope="col">Install Command</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>blood_dap</code></td>
+              <td><code>dap_dispatch</code></td>
+              <td>DAP 1.68 framer, 15 typed commands, no stepping before init or after terminate</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/dap</code></td>
+            </tr>
+            <tr>
+              <td><code>blood_agui</code></td>
+              <td><code>agui_reduce</code></td>
+              <td>SSE/NDJSON framer, RFC 6901/6902 atomic rollback, <code>StatePatchCap</code> non-escalation</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/agui</code></td>
+            </tr>
+            <tr>
+              <td><code>blood_ucan</code></td>
+              <td><code>ucan_verify_chain</code></td>
+              <td><code>linear struct DelegationPermit</code>, traversal rejection, monotonic scope &amp; TTL</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/ucan</code></td>
+            </tr>
+            <tr>
+              <td><code>blood_statechart</code></td>
+              <td><code>statechart_check</code></td>
+              <td>SCXML compound/parallel/history states + BFS/DFS deadlock, livelock &amp; invariant checks</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/statechart</code></td>
+            </tr>
+            <tr>
+              <td><code>blood_intoto</code></td>
+              <td><code>intoto_verify</code></td>
+              <td>DSSE v1 PAE, in-toto v1, SLSA v1.0 SHA-256 matching, deny-by-default Sigstore policy</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/intoto</code></td>
+            </tr>
+            <tr>
+              <td><code>blood_agent_mesh</code></td>
+              <td><code>agent_mesh_route</code></td>
+              <td><code>ACP &harr; A2A &harr; AG-UI &harr; DAP</code> translation, hop/cycle/budget caps, UCAN attenuation</td>
+              <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/agent_mesh</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section" aria-labelledby="bench-heading">
+      <div class="section-head">
+        <h2 id="bench-heading">Measured Benchmarks (<code>Windows x64</code>)</h2>
+        <button type="button" id="btn-live-bench" class="btn btn-secondary">Measure Live in Browser (200&times;)</button>
+      </div>
+      <p class="section-note">
+        Measured locally on <code>Windows x64</code> (<code>4,000</code> iterations per workload, 20 batched medians). Artifact sizes: <code>blood_agent_suite.wasm</code> <strong>344,175 B</strong> raw (<strong>139,757 B</strong> gzip, <strong>113,867 B</strong> Brotli, <code>0</code> imports); <code>agent_suite_cli.exe</code> <strong>836,608 B</strong>. Node.js and Python peer snippets are minimal baselines omitting full RFC 6901/6902 validation, path traversal/glob attenuation, deadlock/livelock analysis, and algebraic-effect dispatch.
+      </p>
+      <div class="live-bench-line" id="live-bench-out" aria-live="polite">Click “Measure Live in Browser” to time all 6 WASM exports directly in this tab.</div>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Measured benchmark table">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">Workload</th>
+              <th scope="col">Blood WASM (<code>--opt z</code>)</th>
+              <th scope="col">WASM ops/s</th>
+              <th scope="col">Blood CLI Spawn (cold)</th>
+              <th scope="col">Node.js v24.24.0 (minimal)</th>
+              <th scope="col">Python 3.15.3 (minimal)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>dap</code></td>
+              <td class="mono tabular">3.67 &micro;s</td>
+              <td class="mono tabular">272,220</td>
+              <td class="mono tabular">4.91 ms</td>
+              <td class="mono tabular">0.89 &micro;s</td>
+              <td class="mono tabular">3.79 &micro;s</td>
+            </tr>
+            <tr>
+              <td><code>agui</code></td>
+              <td class="mono tabular">8.12 &micro;s</td>
+              <td class="mono tabular">123,092</td>
+              <td class="mono tabular">5.05 ms</td>
+              <td class="mono tabular">1.75 &micro;s</td>
+              <td class="mono tabular">4.47 &micro;s</td>
+            </tr>
+            <tr>
+              <td><code>ucan</code></td>
+              <td class="mono tabular">8.14 &micro;s</td>
+              <td class="mono tabular">122,835</td>
+              <td class="mono tabular">5.09 ms</td>
+              <td class="mono tabular">0.63 &micro;s</td>
+              <td class="mono tabular">3.15 &micro;s</td>
+            </tr>
+            <tr>
+              <td><code>statechart</code></td>
+              <td class="mono tabular">8.00 &micro;s</td>
+              <td class="mono tabular">125,039</td>
+              <td class="mono tabular">5.22 ms</td>
+              <td class="mono tabular">0.82 &micro;s</td>
+              <td class="mono tabular">3.47 &micro;s</td>
+            </tr>
+            <tr>
+              <td><code>intoto</code></td>
+              <td class="mono tabular">8.60 &micro;s</td>
+              <td class="mono tabular">116,225</td>
+              <td class="mono tabular">5.35 ms</td>
+              <td class="mono tabular">3.87 &micro;s</td>
+              <td class="mono tabular">7.09 &micro;s</td>
+            </tr>
+            <tr>
+              <td><code>mesh</code></td>
+              <td class="mono tabular">5.85 &micro;s</td>
+              <td class="mono tabular">170,926</td>
+              <td class="mono tabular">5.12 ms</td>
+              <td class="mono tabular">0.66 &micro;s</td>
+              <td class="mono tabular">3.27 &micro;s</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div id="sr-status" class="sr-only" aria-live="polite"></div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>MIT License &copy; 2026 Mehdi Fanai · Pure Blood <code>v0.0.28</code> (<code>caps: []</code>)</span>
+      <span>Built fresh in GitHub Actions into <code>_site/blood_agent_suite.wasm</code> (zero committed binaries).</span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

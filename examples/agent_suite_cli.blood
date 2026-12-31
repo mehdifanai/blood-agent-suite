@@ -1,0 +1,61 @@
+namespace agent_suite_cli
+
+// Native CLI wrapper around the 6 zero-capability (`caps: []`) pure-Blood
+// packages in `blood-agent-suite`. Uses `std.sys.Stdio`, `std.sys.Fs`, and
+// `std.sys.Env` (for CLI args only) — zero native C libc bindings.
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-agent-suite CLI v0.1.0 (zero-capability core packages)")
+    std.sys.Stdio.eprintln("Usage: agent_suite_cli <dap|agui|ucan|statechart|intoto|mesh> [FILE|-]")
+}
+
+priv fn read_input(path_opt: Option<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path_opt is .Some(p) {
+        if p != "-" {
+            return std.sys.Fs.read(p)?
+        }
+    }
+    std.bytes.Bytes.into_vec(move std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 2u8
+        }
+        let cmd = args[0u64]
+        let file_arg: Option<str> = if args.len() > 1u64 {
+            .Some(args[1u64].clone())
+        } else {
+            .None
+        }
+        let raw = try {
+            read_input(file_arg)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("agent_suite_cli: failed to read input")
+                return 1u8
+            }
+        }
+        let out_buf = std.bytes.Bytes.with_capacity(512u64)
+        match cmd {
+            "dap" => blood_dap.dap_dispatch_bytes_into(raw.view_of(), mut out_buf)
+            "agui" => blood_agui.agui_reduce_bytes_into(raw.view_of(), mut out_buf)
+            "ucan" => blood_ucan.ucan_verify_bytes_into(raw.view_of(), mut out_buf)
+            "statechart" => blood_statechart.statechart_check_bytes_into(raw.view_of(), mut out_buf)
+            "intoto" => blood_intoto.intoto_verify_bytes_into(raw.view_of(), mut out_buf)
+            "mesh" => blood_agent_mesh.agent_mesh_route_bytes_into(raw.view_of(), mut out_buf)
+            _ => {
+                print_usage()
+                return 2u8
+            }
+        }
+        out_buf.push_byte(10u8)
+        let _ = std.sys.Stdio.write_out(out_buf.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

@@ -1,0 +1,1290 @@
+namespace blood_agui
+
+// AG-UI SSE/NDJSON streaming event framer, deterministic RFC 6902 JSON Patch
+// atomic state reducer with full rollback on error/failed test/bounds, and
+// compile-time `ToolApprovalCap` / `StatePatchCap` algebraic effects.
+// Zero host capabilities (`caps: []`), zero FFI.
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_JSON_DEPTH: u64 = 32u64
+pub const MAX_PATCH_OPS: u64 = 256u64
+
+@derive(Show, Eq)
+pub enum AguiError {
+    BadJson { detail: str },
+    DepthExceeded { max: u64 },
+    TooManyOps { count: u64 },
+    InvalidPointer { pointer: str },
+    MissingParent { pointer: str },
+    PathNotFound { pointer: str },
+    IndexOutOfBounds { pointer: str, index: u64, len: u64 },
+    InvalidOp { op: str },
+    MissingField { field: str },
+    SelfChildMove { from: str, path: str },
+    TestFailed { pointer: str },
+    CapabilityDenied { cap: str, detail: str },
+    InvalidEvent { detail: str },
+}
+
+pub fn agui_error_code(e: AguiError) -> str {
+    match e {
+        .BadJson { .. } => "bad_json"
+        .DepthExceeded { .. } => "depth_exceeded"
+        .TooManyOps { .. } => "too_many_ops"
+        .InvalidPointer { .. } => "invalid_pointer"
+        .MissingParent { .. } => "missing_parent"
+        .PathNotFound { .. } => "path_not_found"
+        .IndexOutOfBounds { .. } => "index_out_of_bounds"
+        .InvalidOp { .. } => "invalid_op"
+        .MissingField { .. } => "missing_field"
+        .SelfChildMove { .. } => "self_child_move"
+        .TestFailed { .. } => "test_failed"
+        .CapabilityDenied { .. } => "capability_denied"
+        .InvalidEvent { .. } => "invalid_event"
+    }
+}
+
+pub fn agui_error_detail(e: AguiError) -> str {
+    match e {
+        .BadJson { detail } => detail.clone()
+        .DepthExceeded { max } => "JSON nesting exceeded depth limit $max"
+        .TooManyOps { count } => "patch op count $count exceeds max $MAX_PATCH_OPS"
+        .InvalidPointer { pointer } => "invalid RFC 6901 JSON Pointer: '$pointer'"
+        .MissingParent { pointer } => "parent container missing for '$pointer'"
+        .PathNotFound { pointer } => "target path not found: '$pointer'"
+        .IndexOutOfBounds { pointer, index, len } => "array index $index out of bounds (len=$len) at '$pointer'"
+        .InvalidOp { op } => "unsupported RFC 6902 op: '$op'"
+        .MissingField { field } => "missing required patch field: '$field'"
+        .SelfChildMove { from, path } => "cannot move '$from' into its own descendant '$path'"
+        .TestFailed { pointer } => "RFC 6902 test failed at '$pointer'"
+        .CapabilityDenied { cap, detail } => "$cap denied: $detail"
+        .InvalidEvent { detail } => detail.clone()
+    }
+}
+
+// ============================================================================
+// Pure-Blood Ordered JSON Value DOM (RFC 8259 / RFC 6902)
+// ============================================================================
+
+@derive(Show)
+pub struct JsonMember {
+    pub key: str,
+    pub val: JsonVal,
+}
+
+@derive(Show)
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<JsonMember>),
+}
+
+priv fn clone_members(xs: [JsonMember]) -> Vec<JsonMember> {
+    let out: Vec<JsonMember> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(JsonMember {
+            key: xs[i].key.clone(),
+            val: clone_val(xs[i].val),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_arr(xs: [JsonVal]) -> Vec<JsonVal> {
+    let out: Vec<JsonVal> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(clone_val(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
+pub fn clone_val(v: JsonVal) -> JsonVal {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Num(s) => .Num(s.clone())
+        .Str(s) => .Str(s.clone())
+        .Arr(xs) => .Arr(clone_arr(xs.view_of()))
+        .Obj(ms) => .Obj(clone_members(ms.view_of()))
+    }
+}
+
+priv fn is_plain_int_str(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 {
+        return false
+    }
+    let i: u64 = if b[0u64] == 45u8 { 1u64 } else { 0u64 }
+    if i >= b.len() {
+        return false
+    }
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn num_canonical_eq(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if is_plain_int_str(a) && is_plain_int_str(b) {
+        let ai: Option<i64> = try std.num.parse_i64(a)
+        let bi: Option<i64> = try std.num.parse_i64(b)
+        if ai is .Some(x) && bi is .Some(y) {
+            return x == y
+        }
+        let au: Option<u64> = try std.num.parse_u64(a)
+        let bu: Option<u64> = try std.num.parse_u64(b)
+        if au is .Some(ux) && bu is .Some(uy) {
+            return ux == uy
+        }
+        return false
+    }
+    let af = std.num.parse_f64(a) catch { std.Malformed { .. } => return false }
+    let bf = std.num.parse_f64(b) catch { std.Malformed { .. } => return false }
+    af == bf
+}
+
+/// Deep structural JSON equality per RFC 6902 section 4.6 (object key order independent).
+pub fn json_val_eq(a: JsonVal, b: JsonVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Num(x), .Num(y)) => num_canonical_eq(x, y)
+        (.Str(x), .Str(y)) => x == y
+        (.Arr(xa), .Arr(xb)) => {
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !json_val_eq(xa[i], xb[i]) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        (.Obj(oa), .Obj(ob)) => {
+            if oa.len() != ob.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < oa.len() {
+                let k = oa[i].key
+                let found = false
+                let j: u64 = 0u64
+                while j < ob.len() {
+                    if ob[j].key == k {
+                        if !json_val_eq(oa[i].val, ob[j].val) {
+                            return false
+                        }
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !found {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn parse_cursor_val(c: std.json.Cursor, depth: u64) -> JsonVal fails { AguiError } {
+    if depth > MAX_JSON_DEPTH {
+        fail .DepthExceeded { max: MAX_JSON_DEPTH }
+    }
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON value" }
+    }
+    match kind {
+        .Null => .Null
+        .Bool => {
+            let b = c.as_bool() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid bool" } }
+            .Bool(b)
+        }
+        .Number => {
+            let raw = c.raw() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid number" } }
+            let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .BadJson { detail: "invalid UTF-8 number" } }
+            .Num(s)
+        }
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid string" } }
+            .Str(s)
+        }
+        .Array => {
+            let elems: Vec<JsonVal> = []
+            let it = c
+            loop {
+                let next_opt = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid array element" } }
+                let .Some(ec) = next_opt else { break }
+                elems.push(parse_cursor_val(ec, depth + 1u64)?)
+            }
+            .Arr(elems)
+        }
+        .Object => {
+            let members: Vec<JsonMember> = []
+            let it = c
+            loop {
+                let next_opt = it.next_field() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid object field" } }
+                let .Some(f) = next_opt else { break }
+                let key = f.key_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid object key" } }
+                let val = parse_cursor_val(f.value, depth + 1u64)?
+                // Deduplicate keeping last write (matches RFC 8259 / JS / Python)
+                let replaced = false
+                let i: u64 = 0u64
+                while i < members.len() {
+                    if members[i].key == key {
+                        members[i] = JsonMember { key: key.clone(), val: clone_val(val) }
+                        replaced = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !replaced {
+                    members.push(JsonMember { key, val })
+                }
+            }
+            .Obj(members)
+        }
+    }
+}
+
+pub fn parse_json_val(raw: [u8]) -> JsonVal fails { AguiError } {
+    let cur = std.json.Cursor.new(raw)
+    let val = parse_cursor_val(cur, 0u64)?
+    let chk = std.json.Cursor.new(raw)
+    chk.skip_value() catch { std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON root" } }
+    if !chk.at_end() {
+        fail .BadJson { detail: "trailing tokens after JSON value" }
+    }
+    val
+}
+
+pub fn write_json_val_into(v: JsonVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(s) => out.push_str(s)
+        .Str(s) => std.json.push_str(mut out, s)
+        .Arr(xs) => {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                write_json_val_into(xs[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(ms) => {
+            out.push_byte(123u8)
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                std.json.push_str(mut out, ms[i].key)
+                out.push_byte(58u8)
+                write_json_val_into(ms[i].val, mut out)
+                i += 1u64
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn stringify_json_val(v: JsonVal) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    write_json_val_into(v, mut b)
+    b.to_str() catch { std.Malformed { .. } => "null" }
+}
+
+// ============================================================================
+// RFC 6901 JSON Pointer & RFC 6902 JSON Patch Engine
+// ============================================================================
+
+/// Parses an RFC 6901 JSON Pointer into unescaped reference tokens.
+pub fn parse_json_pointer(ptr: str) -> Vec<str> fails { AguiError } {
+    if ptr.is_empty() {
+        return []
+    }
+    if !ptr.starts_with("/") {
+        fail .InvalidPointer { pointer: ptr.clone() }
+    }
+    let tail = ptr[1u64..ptr.len()].clone()
+    let raw_tokens = tail.split("/")
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i]
+        let b: [u8] = tok
+        let buf = std.bytes.Bytes.with_capacity(b.len())
+        let j: u64 = 0u64
+        while j < b.len() {
+            if b[j] == 126u8 {
+                if j + 1u64 >= b.len() {
+                    fail .InvalidPointer { pointer: ptr.clone() }
+                }
+                let next_b = b[j + 1u64]
+                if next_b == 48u8 {
+                    buf.push_byte(126u8)
+                } else if next_b == 49u8 {
+                    buf.push_byte(47u8)
+                } else {
+                    fail .InvalidPointer { pointer: ptr.clone() }
+                }
+                j += 2u64
+            } else {
+                buf.push_byte(b[j])
+                j += 1u64
+            }
+        }
+        let dec = buf.to_str() catch { std.Malformed { .. } => fail .InvalidPointer { pointer: ptr.clone() } }
+        out.push(dec)
+        i += 1u64
+    }
+    out
+}
+
+/// Strict RFC 6901 array index parser (rejects leading zeros like "01", signs, and non-digits).
+priv fn parse_array_index(tok: str, pointer: str) -> u64 fails { AguiError } {
+    let b: [u8] = tok
+    if b.len() == 0u64 {
+        fail .InvalidPointer { pointer: pointer.clone() }
+    }
+    if b.len() > 1u64 && b[0u64] == 48u8 {
+        fail .InvalidPointer { pointer: pointer.clone() }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            fail .InvalidPointer { pointer: pointer.clone() }
+        }
+        let d = (b[i] - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidPointer { pointer: pointer.clone() }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn is_proper_prefix(from_toks: [str], path_toks: [str]) -> bool {
+    if path_toks.len() <= from_toks.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < from_toks.len() {
+        if from_toks[i] != path_toks[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn get_at(doc: JsonVal, toks: [str], idx: u64, ptr: str) -> JsonVal fails { AguiError } {
+    if idx >= toks.len() {
+        return clone_val(doc)
+    }
+    let seg = toks[idx]
+    match doc {
+        .Obj(ms) => {
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].key == seg {
+                    return get_at(ms[i].val, toks, idx + 1u64, ptr)?
+                }
+                i += 1u64
+            }
+            fail .PathNotFound { pointer: ptr.clone() }
+        }
+        .Arr(xs) => {
+            let ai = parse_array_index(seg, ptr)?
+            if ai >= xs.len() {
+                fail .IndexOutOfBounds { pointer: ptr.clone(), index: ai, len: xs.len() }
+            }
+            get_at(xs[ai], toks, idx + 1u64, ptr)?
+        }
+        _ => fail .PathNotFound { pointer: ptr.clone() }
+    }
+}
+
+priv fn vec_insert_val(xs: [JsonVal], at: u64, move val: JsonVal) -> Vec<JsonVal> {
+    let out: Vec<JsonVal> = []
+    let inserted = false
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i == at {
+            out.push(clone_val(val))
+            inserted = true
+        }
+        out.push(clone_val(xs[i]))
+        i += 1u64
+    }
+    if !inserted {
+        out.push(move val)
+    }
+    out
+}
+
+priv fn vec_remove_val(xs: [JsonVal], at: u64) -> (Vec<JsonVal>, JsonVal) {
+    let out: Vec<JsonVal> = []
+    let removed: JsonVal = .Null
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i == at {
+            removed = clone_val(xs[i])
+        } else {
+            out.push(clone_val(xs[i]))
+        }
+        i += 1u64
+    }
+    (out, removed)
+}
+
+priv fn add_at(doc: JsonVal, toks: [str], idx: u64, val: JsonVal, ptr: str) -> JsonVal fails { AguiError } {
+    if toks.len() == 0u64 {
+        return clone_val(val)
+    }
+    let seg = toks[idx]
+    let is_last = idx + 1u64 == toks.len()
+    match doc {
+        .Obj(ms) => {
+            let out: Vec<JsonMember> = []
+            let found = false
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].key == seg {
+                    found = true
+                    if is_last {
+                        out.push(JsonMember { key: seg.clone(), val: clone_val(val) })
+                    } else {
+                        out.push(JsonMember { key: seg.clone(), val: add_at(ms[i].val, toks, idx + 1u64, val, ptr)? })
+                    }
+                } else {
+                    out.push(JsonMember { key: ms[i].key.clone(), val: clone_val(ms[i].val) })
+                }
+                i += 1u64
+            }
+            if !found {
+                if is_last {
+                    out.push(JsonMember { key: seg.clone(), val: clone_val(val) })
+                } else {
+                    fail .MissingParent { pointer: ptr.clone() }
+                }
+            }
+            .Obj(out)
+        }
+        .Arr(xs) => {
+            if is_last {
+                if seg == "-" {
+                    let out = clone_arr(xs.view_of())
+                    out.push(clone_val(val))
+                    return .Arr(out)
+                }
+                let ai = parse_array_index(seg, ptr)?
+                if ai > xs.len() {
+                    fail .IndexOutOfBounds { pointer: ptr.clone(), index: ai, len: xs.len() }
+                }
+                .Arr(vec_insert_val(xs.view_of(), ai, move clone_val(val)))
+            } else {
+                let ai = parse_array_index(seg, ptr)?
+                if ai >= xs.len() {
+                    fail .IndexOutOfBounds { pointer: ptr.clone(), index: ai, len: xs.len() }
+                }
+                let out: Vec<JsonVal> = []
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if i == ai {
+                        out.push(add_at(xs[i], toks, idx + 1u64, val, ptr)?)
+                    } else {
+                        out.push(clone_val(xs[i]))
+                    }
+                    i += 1u64
+                }
+                .Arr(out)
+            }
+        }
+        _ => fail .MissingParent { pointer: ptr.clone() }
+    }
+}
+
+priv fn remove_at(doc: JsonVal, toks: [str], idx: u64, ptr: str) -> (JsonVal, JsonVal) fails { AguiError } {
+    if toks.len() == 0u64 {
+        fail .PathNotFound { pointer: ptr.clone() }
+    }
+    let seg = toks[idx]
+    let is_last = idx + 1u64 == toks.len()
+    match doc {
+        .Obj(ms) => {
+            let out: Vec<JsonMember> = []
+            let found = false
+            let removed: JsonVal = .Null
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].key == seg {
+                    found = true
+                    if is_last {
+                        removed = clone_val(ms[i].val)
+                    } else {
+                        let (child, rem) = remove_at(ms[i].val, toks, idx + 1u64, ptr)?
+                        removed = rem
+                        out.push(JsonMember { key: seg.clone(), val: child })
+                    }
+                } else {
+                    out.push(JsonMember { key: ms[i].key.clone(), val: clone_val(ms[i].val) })
+                }
+                i += 1u64
+            }
+            if !found {
+                fail .PathNotFound { pointer: ptr.clone() }
+            }
+            (.Obj(out), removed)
+        }
+        .Arr(xs) => {
+            let ai = parse_array_index(seg, ptr)?
+            if ai >= xs.len() {
+                fail .IndexOutOfBounds { pointer: ptr.clone(), index: ai, len: xs.len() }
+            }
+            if is_last {
+                let (next_arr, rem) = vec_remove_val(xs.view_of(), ai)
+                (.Arr(next_arr), rem)
+            } else {
+                let out: Vec<JsonVal> = []
+                let removed: JsonVal = .Null
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if i == ai {
+                        let (child, rem) = remove_at(xs[i], toks, idx + 1u64, ptr)?
+                        removed = rem
+                        out.push(child)
+                    } else {
+                        out.push(clone_val(xs[i]))
+                    }
+                    i += 1u64
+                }
+                (.Arr(out), removed)
+            }
+        }
+        _ => fail .PathNotFound { pointer: ptr.clone() }
+    }
+}
+
+priv fn replace_at(doc: JsonVal, toks: [str], idx: u64, val: JsonVal, ptr: str) -> JsonVal fails { AguiError } {
+    if toks.len() == 0u64 {
+        return clone_val(val)
+    }
+    let seg = toks[idx]
+    let is_last = idx + 1u64 == toks.len()
+    match doc {
+        .Obj(ms) => {
+            let out: Vec<JsonMember> = []
+            let found = false
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].key == seg {
+                    found = true
+                    if is_last {
+                        out.push(JsonMember { key: seg.clone(), val: clone_val(val) })
+                    } else {
+                        out.push(JsonMember { key: seg.clone(), val: replace_at(ms[i].val, toks, idx + 1u64, val, ptr)? })
+                    }
+                } else {
+                    out.push(JsonMember { key: ms[i].key.clone(), val: clone_val(ms[i].val) })
+                }
+                i += 1u64
+            }
+            if !found {
+                fail .PathNotFound { pointer: ptr.clone() }
+            }
+            .Obj(out)
+        }
+        .Arr(xs) => {
+            let ai = parse_array_index(seg, ptr)?
+            if ai >= xs.len() {
+                fail .IndexOutOfBounds { pointer: ptr.clone(), index: ai, len: xs.len() }
+            }
+            let out: Vec<JsonVal> = []
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i == ai {
+                    if is_last {
+                        out.push(clone_val(val))
+                    } else {
+                        out.push(replace_at(xs[i], toks, idx + 1u64, val, ptr)?)
+                    }
+                } else {
+                    out.push(clone_val(xs[i]))
+                }
+                i += 1u64
+            }
+            .Arr(out)
+        }
+        _ => fail .PathNotFound { pointer: ptr.clone() }
+    }
+}
+
+// ============================================================================
+// Compile-Time Algebraic Capability Effects
+// ============================================================================
+
+pub service ToolApprovalCap {
+    fn approve_tool(tool_name: str, args_json: str) -> bool
+}
+
+pub service StatePatchCap {
+    fn allow_patch_path(op: str, pointer: str) -> bool
+}
+
+pub layer AllowAllToolCap: ToolApprovalCap {
+    fn approve_tool(_tool_name: str, _args_json: str) -> bool { true }
+}
+
+pub layer DenyAllToolCap: ToolApprovalCap {
+    fn approve_tool(_tool_name: str, _args_json: str) -> bool { false }
+}
+
+pub layer AllowListToolCap(allow_csv: str): ToolApprovalCap {
+    fn approve_tool(tool_name: str, _args_json: str) -> bool {
+        if allow_csv.is_empty() {
+            return false
+        }
+        let parts = allow_csv.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if parts[i].trim() == tool_name {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    }
+}
+
+pub layer AllowAllPatchCap: StatePatchCap {
+    fn allow_patch_path(_op: str, _pointer: str) -> bool { true }
+}
+
+pub layer ReadOnlyPatchCap: StatePatchCap {
+    fn allow_patch_path(op: str, _pointer: str) -> bool { op == "test" }
+}
+
+/// Non-escalation patch guard: `test` is read-only and allowed everywhere;
+/// mutating ops (`add`/`remove`/`replace`/`move`/`copy`) MUST match one of
+/// the comma-separated pointer prefixes AND may never target `/__proto__`,
+/// `/role`, `/auth`, or `/permissions` unless explicitly listed.
+pub layer PrefixAllowPatchCap(prefixes_csv: str): StatePatchCap {
+    fn allow_patch_path(op: str, pointer: str) -> bool {
+        if op == "test" {
+            return true
+        }
+        if prefixes_csv.is_empty() {
+            return false
+        }
+        let parts = prefixes_csv.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let p = parts[i].trim()
+            if !p.is_empty() {
+                if pointer == p || pointer.starts_with("$p/") {
+                    return true
+                }
+            }
+            i += 1u64
+        }
+        false
+    }
+}
+
+// ============================================================================
+// Atomic RFC 6902 Patch Application (Full Rollback on Failure)
+// ============================================================================
+
+@derive(Show)
+pub struct PatchOp {
+    pub op: str,
+    pub path: str,
+    pub from: str,
+    pub has_value: bool,
+    pub value: JsonVal,
+}
+
+@derive(Show)
+pub struct PatchResult {
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub applied_ops: u64,
+    pub has_failed_index: bool,
+    pub failed_op_index: u64,
+    pub error_code: str,
+    pub error_detail: str,
+    pub state: JsonVal,
+}
+
+priv fn parse_patch_ops(ops_val: JsonVal) -> Vec<PatchOp> fails { AguiError } {
+    let .Arr(items) = ops_val else {
+        fail .BadJson { detail: "RFC 6902 patch must be a JSON array" }
+    }
+    if items.len() > MAX_PATCH_OPS {
+        fail .TooManyOps { count: items.len() }
+    }
+    let out: Vec<PatchOp> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let .Obj(ms) = items[i] else {
+            fail .BadJson { detail: "patch operation must be an object" }
+        }
+        let op = ""
+        let path = ""
+        let has_path = false
+        let from = ""
+        let has_from = false
+        let has_value = false
+        let value: JsonVal = .Null
+        let j: u64 = 0u64
+        while j < ms.len() {
+            let k = ms[j].key
+            if k == "op" {
+                let .Str(s) = ms[j].val else { fail .BadJson { detail: "patch op must be string" } }
+                op = s.clone()
+            } else if k == "path" {
+                let .Str(s) = ms[j].val else { fail .BadJson { detail: "patch path must be string" } }
+                path = s.clone()
+                has_path = true
+            } else if k == "from" {
+                let .Str(s) = ms[j].val else { fail .BadJson { detail: "patch from must be string" } }
+                from = s.clone()
+                has_from = true
+            } else if k == "value" {
+                value = clone_val(ms[j].val)
+                has_value = true
+            }
+            j += 1u64
+        }
+        if op.is_empty() {
+            fail .MissingField { field: "op" }
+        }
+        if !has_path {
+            fail .MissingField { field: "path" }
+        }
+        if (op == "move" || op == "copy") && !has_from {
+            fail .MissingField { field: "from" }
+        }
+        out.push(PatchOp { op, path, from, has_value, value })
+        i += 1u64
+    }
+    out
+}
+
+priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatchCap } fails { AguiError } {
+    if !StatePatchCap.allow_patch_path(op.op, op.path) {
+        fail .CapabilityDenied { cap: "StatePatchCap", detail: "${op.op} ${op.path}" }
+    }
+    if op.op == "move" && !StatePatchCap.allow_patch_path("remove", op.from) {
+        fail .CapabilityDenied { cap: "StatePatchCap", detail: "move from ${op.from}" }
+    }
+    let path_toks = parse_json_pointer(op.path)?
+    match op.op {
+        "add" => {
+            if !op.has_value {
+                fail .MissingField { field: "value" }
+            }
+            add_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+        }
+        "remove" => {
+            let (next_doc, _rem) = remove_at(doc, path_toks.view_of(), 0u64, op.path)?
+            next_doc
+        }
+        "replace" => {
+            if !op.has_value {
+                fail .MissingField { field: "value" }
+            }
+            replace_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+        }
+        "move" => {
+            let from_toks = parse_json_pointer(op.from)?
+            if is_proper_prefix(from_toks.view_of(), path_toks.view_of()) {
+                fail .SelfChildMove { from: op.from.clone(), path: op.path.clone() }
+            }
+            let (after_rem, moved_val) = remove_at(doc, from_toks.view_of(), 0u64, op.from)?
+            add_at(after_rem, path_toks.view_of(), 0u64, moved_val, op.path)?
+        }
+        "copy" => {
+            if !StatePatchCap.allow_patch_path("copy", op.from) {
+                fail .CapabilityDenied { cap: "StatePatchCap", detail: "copy from ${op.from}" }
+            }
+            let from_toks = parse_json_pointer(op.from)?
+            let copied = get_at(doc, from_toks.view_of(), 0u64, op.from)?
+            add_at(doc, path_toks.view_of(), 0u64, copied, op.path)?
+        }
+        "test" => {
+            if !op.has_value {
+                fail .MissingField { field: "value" }
+            }
+            let actual = get_at(doc, path_toks.view_of(), 0u64, op.path)?
+            if !json_val_eq(actual, op.value) {
+                fail .TestFailed { pointer: op.path.clone() }
+            }
+            clone_val(doc)
+        }
+        _ => fail .InvalidOp { op: op.op.clone() }
+    }
+}
+
+/// Applies an RFC 6902 patch atomically: if ANY operation fails, returns the
+/// exact untouched original state with `rolled_back = true`.
+pub fn apply_patch_atomic(original: JsonVal, ops: [PatchOp]) -> PatchResult needs { StatePatchCap } {
+    if ops.len() > MAX_PATCH_OPS {
+        return PatchResult {
+            ok: false,
+            rolled_back: true,
+            applied_ops: 0u64,
+            has_failed_index: true,
+            failed_op_index: 0u64,
+            error_code: "too_many_ops",
+            error_detail: "patch exceeded max op limit $MAX_PATCH_OPS",
+            state: clone_val(original),
+        }
+    }
+    let working = clone_val(original)
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let next = try { apply_single_op(working, ops[i])? } catch {
+            e => {
+                return PatchResult {
+                    ok: false,
+                    rolled_back: true,
+                    applied_ops: 0u64,
+                    has_failed_index: true,
+                    failed_op_index: i,
+                    error_code: agui_error_code(e),
+                    error_detail: agui_error_detail(e),
+                    state: clone_val(original),
+                }
+            }
+        }
+        working = next
+        i += 1u64
+    }
+    PatchResult {
+        ok: true,
+        rolled_back: false,
+        applied_ops: ops.len(),
+        has_failed_index: false,
+        failed_op_index: 0u64,
+        error_code: "",
+        error_detail: "",
+        state: working,
+    }
+}
+
+// ============================================================================
+// AG-UI SSE / NDJSON Event Framer & Stream Reducer
+// ============================================================================
+
+@derive(Show)
+pub struct AguiStreamReport {
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub events_processed: u64,
+    pub applied_ops: u64,
+    pub run_status: str,
+    pub transcript: str,
+    pub approved_tools: Vec<str>,
+    pub denied_tools: Vec<str>,
+    pub error_code: str,
+    pub error_detail: str,
+    pub has_failed_index: bool,
+    pub failed_op_index: u64,
+    pub state: JsonVal,
+}
+
+pub fn encode_sse_event(event_type: str, data_json: str) -> str {
+    "event: $event_type\ndata: $data_json\n\n"
+}
+
+pub fn encode_ndjson_event(data_json: str) -> str {
+    "$data_json\n"
+}
+
+/// Parses SSE (`data: {...}\n\n`) or NDJSON (`{...}\n`) text into JSON event payloads.
+pub fn parse_agui_events_text(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.replace("\r\n", "\n").split("\n")
+    let data_buf: Vec<str> = []
+    let has_sse_prefix = false
+    let fi: u64 = 0u64
+    while fi < lines.len() {
+        let t0 = lines[fi].trim()
+        if !t0.is_empty() {
+            has_sse_prefix = t0.starts_with("data:") || t0.starts_with("event:") || t0.starts_with("id:") || t0.starts_with("retry:") || t0.starts_with(":")
+            break
+        }
+        fi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        let trimmed = ln.trim()
+        if has_sse_prefix {
+            if trimmed.is_empty() {
+                if data_buf.len() > 0u64 {
+                    let joined = std.text.join(data_buf, "\n")
+                    out.push(joined)
+                    data_buf = []
+                }
+            } else if trimmed.starts_with(":") {
+                // SSE comment
+                let _ = 0u64
+            } else if trimmed.starts_with("data:") {
+                let after = trimmed[5u64..trimmed.len()].trim()
+                if after != "[DONE]" && !after.is_empty() {
+                    data_buf.push(after)
+                }
+            }
+        } else {
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+        i += 1u64
+    }
+    if data_buf.len() > 0u64 {
+        out.push(std.text.join(data_buf, "\n"))
+    }
+    out
+}
+
+priv fn obj_get_str(ms: [JsonMember], key: str) -> str {
+    let i: u64 = 0u64
+    while i < ms.len() {
+        if ms[i].key == key {
+            if ms[i].val is .Str(s) {
+                return s.clone()
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn obj_get_val(ms: [JsonMember], key: str) -> Option<JsonVal> {
+    let i: u64 = 0u64
+    while i < ms.len() {
+        if ms[i].key == key {
+            return .Some(clone_val(ms[i].val))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reduces a sequence of AG-UI JSON event strings over `initial_state`.
+pub fn reduce_agui_events(
+    initial_state: JsonVal,
+    events: [str],
+) -> AguiStreamReport needs { ToolApprovalCap, StatePatchCap } {
+    let state = clone_val(initial_state)
+    let transcript = ""
+    let run_status = "idle"
+    let approved: Vec<str> = []
+    let denied: Vec<str> = []
+    let applied_ops: u64 = 0u64
+    let processed: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev_val = try { parse_json_val(events[i])? } catch {
+            e => {
+                return AguiStreamReport {
+                    ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                    run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                    error_code: agui_error_code(e), error_detail: agui_error_detail(e),
+                    has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                }
+            }
+        }
+        let .Obj(ms) = ev_val else {
+            return AguiStreamReport {
+                ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                error_code: "invalid_event", error_detail: "AG-UI event must be a JSON object",
+                has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+            }
+        }
+        let ev_type = obj_get_str(ms.view_of(), "type")
+        match ev_type {
+            "RUN_STARTED" => { run_status = "running" }
+            "RUN_FINISHED" => { run_status = "finished" }
+            "RUN_ERROR" => {
+                run_status = "error"
+                let msg = obj_get_str(ms.view_of(), "message")
+                transcript.push("[RUN_ERROR: $msg]")
+            }
+            "TEXT_MESSAGE_START" | "TEXT_MESSAGE_END" => { let _ = 0u64 }
+            "TEXT_MESSAGE_CONTENT" => {
+                let delta = obj_get_str(ms.view_of(), "delta")
+                transcript.push(delta)
+            }
+            "TOOL_CALL_START" => {
+                let tname = obj_get_str(ms.view_of(), "toolCallName")
+                let args = obj_get_str(ms.view_of(), "args")
+                if ToolApprovalCap.approve_tool(tname, args) {
+                    approved.push(tname)
+                } else {
+                    denied.push(tname)
+                }
+            }
+            "TOOL_CALL_ARGS" | "TOOL_CALL_END" => { let _ = 0u64 }
+            "STATE_SNAPSHOT" => {
+                if obj_get_val(ms.view_of(), "snapshot") is .Some(snap) {
+                    if !StatePatchCap.allow_patch_path("replace", "") {
+                        return AguiStreamReport {
+                            ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                            run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                            error_code: "capability_denied", error_detail: "StatePatchCap denied root STATE_SNAPSHOT",
+                            has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                        }
+                    }
+                    state = snap
+                }
+            }
+            "STATE_DELTA" => {
+                let delta_opt = obj_get_val(ms.view_of(), "delta")
+                let .Some(delta_val) = delta_opt else {
+                    return AguiStreamReport {
+                        ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                        run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                        error_code: "invalid_event", error_detail: "STATE_DELTA missing delta array",
+                        has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                    }
+                }
+                let ops = try { parse_patch_ops(delta_val)? } catch {
+                    e => {
+                        return AguiStreamReport {
+                            ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                            run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                            error_code: agui_error_code(e), error_detail: agui_error_detail(e),
+                            has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                        }
+                    }
+                }
+                let pr = apply_patch_atomic(state, ops.view_of())
+                if !pr.ok {
+                    return AguiStreamReport {
+                        ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                        run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                        error_code: pr.error_code, error_detail: pr.error_detail,
+                        has_failed_index: pr.has_failed_index, failed_op_index: pr.failed_op_index,
+                        state: clone_val(initial_state),
+                    }
+                }
+                applied_ops += pr.applied_ops
+                state = pr.state
+            }
+            _ => {
+                return AguiStreamReport {
+                    ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                    run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                    error_code: "invalid_event", error_detail: "unsupported AG-UI event type: '$ev_type'",
+                    has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                }
+            }
+        }
+        processed += 1u64
+        i += 1u64
+    }
+
+    AguiStreamReport {
+        ok: true,
+        rolled_back: false,
+        events_processed: processed,
+        applied_ops,
+        run_status,
+        transcript,
+        approved_tools: approved,
+        denied_tools: denied,
+        error_code: "",
+        error_detail: "",
+        has_failed_index: false,
+        failed_op_index: 0u64,
+        state,
+    }
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, xs[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_agui_report(r: AguiStreamReport, mut out: std.bytes.Bytes) {
+    out.push_str("{\"protocol\":\"ag-ui\",\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(",\"rolledBack\":")
+    out.push_str(if r.rolled_back { "true" } else { "false" })
+    out.push_str(",\"eventsProcessed\":")
+    out.push_u64(r.events_processed)
+    out.push_str(",\"appliedOps\":")
+    out.push_u64(r.applied_ops)
+    out.push_str(",\"runStatus\":")
+    std.json.push_str(mut out, r.run_status)
+    out.push_str(",\"transcript\":")
+    std.json.push_str(mut out, r.transcript)
+    out.push_str(",\"approvedTools\":")
+    push_str_array(mut out, r.approved_tools.view_of())
+    out.push_str(",\"deniedTools\":")
+    push_str_array(mut out, r.denied_tools.view_of())
+    out.push_str(",\"failedOpIndex\":")
+    if r.has_failed_index {
+        out.push_u64(r.failed_op_index)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"state\":")
+    write_json_val_into(r.state, mut out)
+    if r.error_code.is_empty() {
+        out.push_str(",\"error\":null}")
+    } else {
+        out.push_str(",\"error\":{\"code\":")
+        std.json.push_str(mut out, r.error_code)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, r.error_detail)
+        out.push_str("}}")
+    }
+}
+
+/// JSON entrypoint accepting `{"state":{...},"patch":[...],"allowedPrefixes":"/draft,/items","approvedTools":"search"}`
+/// or `{"state":{...},"events":"data: {...}\n\n"}` or `{"state":{...},"events":[{...}]}`.
+pub fn agui_reduce_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let root = try { parse_json_val(input)? } catch {
+        e => {
+            let r = AguiStreamReport {
+                ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                error_code: agui_error_code(e), error_detail: agui_error_detail(e),
+                has_failed_index: false, failed_op_index: 0u64, state: .Null,
+            }
+            write_agui_report(r, mut out)
+            return
+        }
+    }
+    let .Obj(ms) = root else {
+        let r = AguiStreamReport {
+            ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+            run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+            error_code: "bad_json", error_detail: "input must be a JSON object",
+            has_failed_index: false, failed_op_index: 0u64, state: .Null,
+        }
+        write_agui_report(r, mut out)
+        return
+    }
+    let init_state = obj_get_val(ms.view_of(), "state") ?? .Obj([])
+    let prefixes = ""
+    if obj_get_val(ms.view_of(), "allowedPrefixes") is .Some(pv_opt) {
+        if pv_opt is .Str(ps) {
+            prefixes = ps.clone()
+        } else {
+            let r = AguiStreamReport {
+                ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                error_code: "bad_json", error_detail: "allowedPrefixes must be a string",
+                has_failed_index: false, failed_op_index: 0u64, state: init_state,
+            }
+            write_agui_report(r, mut out)
+            return
+        }
+    }
+    let tools_csv = ""
+    if obj_get_val(ms.view_of(), "approvedTools") is .Some(tv_opt) {
+        if tv_opt is .Str(ts) {
+            tools_csv = ts.clone()
+        } else {
+            let r = AguiStreamReport {
+                ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                error_code: "bad_json", error_detail: "approvedTools must be a string",
+                has_failed_index: false, failed_op_index: 0u64, state: init_state,
+            }
+            write_agui_report(r, mut out)
+            return
+        }
+    }
+    let events: Vec<str> = []
+
+    if obj_get_val(ms.view_of(), "patch") is .Some(pv) {
+        let patch_str = stringify_json_val(pv)
+        events.push("{\"type\":\"STATE_DELTA\",\"delta\":$patch_str}")
+    } else if obj_get_val(ms.view_of(), "events") is .Some(ev) {
+        match ev {
+            .Str(txt) => {
+                events = parse_agui_events_text(txt)
+            }
+            .Arr(items) => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    events.push(stringify_json_val(items[i]))
+                    i += 1u64
+                }
+            }
+            _ => {
+                let r = AguiStreamReport {
+                    ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                    run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                    error_code: "invalid_event", error_detail: "events must be SSE/NDJSON string or array",
+                    has_failed_index: false, failed_op_index: 0u64, state: init_state,
+                }
+                write_agui_report(r, mut out)
+                return
+            }
+        }
+    }
+
+    let report = if !prefixes.is_empty() && !tools_csv.is_empty() {
+        provide { PrefixAllowPatchCap(prefixes), AllowListToolCap(tools_csv) } {
+            reduce_agui_events(init_state, events.view_of())
+        }
+    } else if !prefixes.is_empty() {
+        provide { PrefixAllowPatchCap(prefixes), AllowAllToolCap } {
+            reduce_agui_events(init_state, events.view_of())
+        }
+    } else if !tools_csv.is_empty() {
+        provide { AllowAllPatchCap, AllowListToolCap(tools_csv) } {
+            reduce_agui_events(init_state, events.view_of())
+        }
+    } else {
+        provide { AllowAllPatchCap, AllowAllToolCap } {
+            reduce_agui_events(init_state, events.view_of())
+        }
+    }
+    write_agui_report(report, mut out)
+}
+
+pub fn agui_reduce_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    agui_reduce_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

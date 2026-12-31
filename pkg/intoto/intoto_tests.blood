@@ -1,0 +1,147 @@
+namespace blood_intoto
+
+priv fn sample_statement(sha: str) -> str {
+    "{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{\"name\":\"artifact.bin\",\"digest\":{\"sha256\":\"$sha\"}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{\"buildDefinition\":{\"buildType\":\"https://slsa.dev/blood/build/v1\",\"resolvedDependencies\":[{\"uri\":\"git+https://example.org/repo\",\"digest\":{\"sha256\":\"$sha\"}}]},\"runDetails\":{\"builder\":{\"id\":\"https://github.com/actions/runner\"},\"metadata\":{\"invocationId\":\"inv-1\"}}}}"
+}
+
+test "intoto_known_sha256_vector_and_dsse_pae" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let pae = encode_dsse_pae("application/vnd.in-toto+json", "abc")
+    let pae_str = std.text.from_utf8_slice(pae.view_of()) catch {
+        std.Malformed { .. } => {
+            assert false
+            "err"
+        }
+    }
+    assert pae_str == "DSSEv1 28 application/vnd.in-toto+json 3 abc"
+}
+
+test "intoto_full_slsa_v1_policy_accepts_valid_and_denies_by_default" {
+    let artifact = "blood-release-payload"
+    let art_sha = sha256_hex(artifact)
+    let stmt_str = sample_statement(art_sha)
+    let ptype = "application/vnd.in-toto+json"
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(stmt_str).view_of(), .Standard)
+    let sig_b64 = structural_sig_b64(ptype, std.bytes.of_str(stmt_str).view_of())
+    let env = DsseEnvelope {
+        payload_type: ptype.clone(),
+        payload_b64,
+        payload_bytes: std.bytes.of_str(stmt_str),
+        signatures: [DsseSignature { keyid: "k1", sig_b64 }],
+    }
+    let stmt = parse_slsa_statement(env.payload_bytes.view_of()) catch {
+        _ => {
+            assert false
+            ProvenanceStatement { statement_type: "", predicate_type: "", build_type: "", builder_id: "", invocation_id: "", subjects: [], resolved_deps: [] }
+        }
+    }
+    let tlog: Vec<TlogEntry> = [TlogEntry { log_id: "rekor-1", integrated_time: 1700000000u64, body_sha256: art_sha.clone() }]
+    let ok_pol = PolicyConfig {
+        allowed_builders: ["https://github.com/actions/runner"],
+        allowed_build_types: ["https://slsa.dev/blood/build/v1"],
+        require_tlog: true,
+        min_signatures: 1u64,
+        expected_artifact_sha256: art_sha.clone(),
+    }
+    provide { StructuralSigCap, StructuralLogCap } {
+        let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), ok_pol)
+        assert v is .Ok(1u64)
+    }
+
+    // Deny-by-default sig cap must reject
+    let env2 = parse_dsse_envelope("{\"payloadType\":\"$ptype\",\"payload\":\"${std.enc.base64_str(std.bytes.of_str(stmt_str).view_of(), .Standard)}\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"${structural_sig_b64(ptype, std.bytes.of_str(stmt_str).view_of())}\"}]}") catch {
+        e => {
+            assert intoto_error_code(e) == ""
+            DsseEnvelope { payload_type: "", payload_b64: "", payload_bytes: [], signatures: [] }
+        }
+    }
+    let stmt2 = parse_slsa_statement(env2.payload_bytes.view_of()) catch {
+        e => {
+            assert intoto_error_code(e) == ""
+            ProvenanceStatement { statement_type: "", predicate_type: "", build_type: "", builder_id: "", invocation_id: "", subjects: [], resolved_deps: [] }
+        }
+    }
+    let empty_pol = PolicyConfig {
+        allowed_builders: [],
+        allowed_build_types: [],
+        require_tlog: true,
+        min_signatures: 1u64,
+        expected_artifact_sha256: "",
+    }
+    provide { DenyAllSigCap, DenyAllLogCap } {
+        let denied = try evaluate_bundle_policy(env2, stmt2, [], empty_pol)
+        assert denied.is_err()
+    }
+}
+
+test "verify_property_dsse_pae_injective_no_ambiguity" {
+    verify.property(.{ seed: 202651u64, trials: 180u64, name: "dsse_pae_injectivity" }) { mut t =>
+        let split = 1u64 + t.pick(8u64)
+        let a_type = "t 3 abc"
+        let b_type = "t"
+        let a_body = "x$split"
+        let b_body = "3 abc x$split"
+        let p1 = encode_dsse_pae(a_type, a_body)
+        let p2 = encode_dsse_pae(b_type, b_body)
+        p1.view_of() != p2.view_of()
+    }
+}
+
+test "verify_property_intoto_deny_by_default_empty_allowlist" {
+    verify.property(.{ seed: 202652u64, trials: 100u64, name: "intoto_deny_default" }) { mut t =>
+        let n = t.pick(1000u64)
+        let art = "bin-$n"
+        let sha = sha256_hex(art)
+        let stmt_s = sample_statement(sha)
+        let ptype = "application/vnd.in-toto+json"
+        let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+        let sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+        let req = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k\",\"sig\":\"$sig\"}]},\"tlogEntries\":[],\"artifactText\":\"$art\",\"policy\":{\"allowedBuilders\":[],\"allowedBuildTypes\":[],\"requireTlog\":true,\"minSignatures\":1}}"
+        let out = intoto_verify_json(req)
+        out.contains("\"verified\":false") && out.contains("builder_denied")
+    }
+}
+
+test "intoto_detects_tampered_artifact_digest_and_bad_base64" {
+    let real_sha = sha256_hex("good-artifact")
+    let stmt_s = sample_statement(real_sha)
+    let ptype = "application/vnd.in-toto+json"
+    let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+    let sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+    let tampered = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"rekor-1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"evil-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let out = intoto_verify_json(tampered)
+    assert out.contains("\"verified\":false")
+    assert out.contains("digest_mismatch")
+
+    let bad_b64 = intoto_verify_json("{\"payloadType\":\"application/vnd.in-toto+json\",\"payload\":\"%%%NOT-BASE64%%%\",\"signatures\":[]}")
+    assert bad_b64.contains("\"verified\":false")
+    assert bad_b64.contains("invalid_base64")
+}
+
+test "intoto_dedupes_signatures_validates_dep_sha256_and_policy_types" {
+    let real_sha = sha256_hex("good-artifact")
+    let stmt_s = sample_statement(real_sha)
+    let ptype = "application/vnd.in-toto+json"
+    let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+    let sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+
+    // Duplicate keyid replayed twice cannot satisfy minSignatures: 2
+    let replay = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"},{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"rekor-1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":2}}"
+    let r1 = intoto_verify_json(replay)
+    assert r1.contains("\"verified\":false")
+    assert r1.contains("insufficient_signatures")
+
+    // Two distinct keyids satisfy minSignatures: 2
+    let two_ok = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"},{\"keyid\":\"k2\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"rekor-1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":2}}"
+    assert intoto_verify_json(two_ok).contains("\"verified\":true")
+
+    // Invalid resolvedDependencies digest rejected
+    let bad_dep_stmt = "{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{\"name\":\"a.bin\",\"digest\":{\"sha256\":\"$real_sha\"}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{\"buildDefinition\":{\"buildType\":\"https://slsa.dev/blood/build/v1\",\"resolvedDependencies\":[{\"uri\":\"u\",\"digest\":{\"sha256\":\"NOT_HEX\"}}]},\"runDetails\":{\"builder\":{\"id\":\"b\"},\"metadata\":{\"invocationId\":\"i\"}}}}"
+    let bd_res = try parse_slsa_statement(bad_dep_stmt)
+    assert bd_res.is_err()
+
+    // Invalid minSignatures type rejected fail-closed
+    let bad_min = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"policy\":{\"allowedBuilders\":[],\"allowedBuildTypes\":[],\"minSignatures\":\"two\"}}"
+    assert intoto_verify_json(bad_min).contains("\"code\":\"bad_json\"")
+}
+

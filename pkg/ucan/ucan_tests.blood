@@ -1,0 +1,217 @@
+namespace blood_ucan
+
+test "ucan_linear_permit_delegation_chain_valid" {
+    let root_permit = issue_permit("did:key:root", Capability { scheme: "fs", action: "write", resource: "/repo/**" }, 100u64, 1000u64, "n-root", 3u64)
+    let (tok1, p1) = delegate_once(
+        move root_permit,
+        "did:key:agent-a",
+        Capability { scheme: "fs", action: "read", resource: "/repo/src/**" },
+        150u64,
+        900u64,
+        "n-1",
+    ) catch {
+        _ => {
+            assert false
+            let fb = issue_permit("x", Capability { scheme: "fs", action: "read", resource: "/x" }, 1u64, 2u64, "fb", 0u64)
+            (UcanToken { version: "1.0.0", iss: "", aud: "", nbf: 0u64, exp: 0u64, nonce: "", caps: [], sig: "" }, fb)
+        }
+    }
+    let (tok2, p2) = delegate_once(
+        move p1,
+        "did:key:agent-b",
+        Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" },
+        200u64,
+        500u64,
+        "n-2",
+    ) catch {
+        _ => {
+            assert false
+            let fb = issue_permit("x", Capability { scheme: "fs", action: "read", resource: "/x" }, 1u64, 2u64, "fb", 0u64)
+            (UcanToken { version: "1.0.0", iss: "", aud: "", nbf: 0u64, exp: 0u64, nonce: "", caps: [], sig: "" }, fb)
+        }
+    }
+    let revoked_nonce = revoke_permit(move p2)
+    assert revoked_nonce == "n-2"
+
+    let chain: Vec<UcanToken> = [tok1, tok2]
+    provide { StructuralSigCap } {
+        let ok = try verify_delegation_chain(chain.view_of(), 250u64, [])
+        assert ok is .Ok(2u64)
+    }
+    provide { DenyAllSigCap } {
+        let denied = try verify_delegation_chain(chain.view_of(), 250u64, [])
+        assert denied.is_err()
+    }
+}
+
+test "ucan_rejects_traversal_expiry_revocation_and_escalation" {
+    assert has_unsafe_path_bytes("/repo/../etc/passwd")
+    assert has_unsafe_path_bytes("/repo/%2e%2e/secret")
+    assert has_unsafe_path_bytes("/repo\\secret")
+    assert has_unsafe_path_bytes("/repo//etc")
+    assert !has_unsafe_path_bytes("/repo/src/*.blood")
+
+    let p = Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" }
+    assert attenuates_cap(p, Capability { scheme: "fs", action: "read", resource: "/repo/src/lib.blood" })
+    assert !attenuates_cap(p, Capability { scheme: "fs", action: "write", resource: "/repo/src/lib.blood" })
+    assert !attenuates_cap(p, Capability { scheme: "fs", action: "read", resource: "/repo/src/**" })
+    assert !attenuates_cap(p, Capability { scheme: "fs", action: "read", resource: "/repo/other/lib.blood" })
+    assert !attenuates_cap(p, Capability { scheme: "http", action: "read", resource: "/repo/src/lib.blood" })
+}
+
+test "ucan_json_verify_rejects_tampered_sig_and_marks_non_crypto" {
+    let valid_json = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]},{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"n2\",\"caps\":[\"fs:read:/repo/src/*.blood\"]}]}"
+    let res = ucan_verify_json(valid_json)
+    assert res.contains("\"valid\":true")
+    assert res.contains("\"cryptographicVerification\":false")
+
+    let bad_ttl = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]},{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":600,\"nonce\":\"n2\",\"caps\":[\"fs:read:/repo/src/a.blood\"]}]}"
+    let res2 = ucan_verify_json(bad_ttl)
+    assert res2.contains("\"valid\":false")
+    assert res2.contains("time_escalation")
+}
+
+test "verify_property_ucan_monotonicity_never_widens_scope_or_ttl" {
+    verify.property(.{ seed: 202621u64, trials: 180u64, name: "ucan_monotonicity" }) { mut t =>
+        let parent_nbf = 100u64 + t.pick(200u64)
+        let parent_exp = parent_nbf + 50u64 + t.pick(500u64)
+        let extra_exp = 1u64 + t.pick(200u64)
+        let p_cap = Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" }
+        let p_tok = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:root",
+            aud: "did:key:a",
+            nbf: parent_nbf,
+            exp: parent_exp,
+            nonce: "r",
+            caps: [Capability { scheme: p_cap.scheme.clone(), action: p_cap.action.clone(), resource: p_cap.resource.clone() }],
+            sig: "",
+        }
+        p_tok.sig = structural_tag_token(p_tok)
+
+        // Attack 1: extend exp
+        let c_ttl = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:a",
+            aud: "did:key:b",
+            nbf: parent_nbf,
+            exp: parent_exp + extra_exp,
+            nonce: "c1",
+            caps: [Capability { scheme: "fs", action: "read", resource: "/repo/src/main.blood" }],
+            sig: "",
+        }
+        c_ttl.sig = structural_tag_token(c_ttl)
+
+        // Attack 2: widen action to write/admin/delete/*
+        let bad_actions: Vec<str> = ["write", "admin", "delete", "*"]
+        let ba = bad_actions[t.pick(bad_actions.len())].clone()
+        let c_act = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:a",
+            aud: "did:key:b",
+            nbf: parent_nbf,
+            exp: parent_exp,
+            nonce: "c2",
+            caps: [Capability { scheme: "fs", action: ba, resource: "/repo/src/main.blood" }],
+            sig: "",
+        }
+        c_act.sig = structural_tag_token(c_act)
+
+        // Attack 3: widen resource or traverse
+        let bad_res: Vec<str> = ["/repo/**", "/etc/passwd", "/repo/src/../secret", "/repo/src/%2e%2e/a", "/repo/src/**"]
+        let br = bad_res[t.pick(bad_res.len())].clone()
+        let c_res = UcanToken {
+            version: UCAN_SPEC_VERSION,
+            iss: "did:key:a",
+            aud: "did:key:b",
+            nbf: parent_nbf,
+            exp: parent_exp,
+            nonce: "c3",
+            caps: [Capability { scheme: "fs", action: "read", resource: br }],
+            sig: "",
+        }
+        c_res.sig = structural_tag_token(c_res)
+
+        let p_copy2 = UcanToken {
+            version: p_tok.version.clone(), iss: p_tok.iss.clone(), aud: p_tok.aud.clone(),
+            nbf: p_tok.nbf, exp: p_tok.exp, nonce: p_tok.nonce.clone(),
+            caps: [Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" }],
+            sig: p_tok.sig.clone(),
+        }
+        let p_copy3 = UcanToken {
+            version: p_tok.version.clone(), iss: p_tok.iss.clone(), aud: p_tok.aud.clone(),
+            nbf: p_tok.nbf, exp: p_tok.exp, nonce: p_tok.nonce.clone(),
+            caps: [Capability { scheme: "fs", action: "read", resource: "/repo/src/*.blood" }],
+            sig: p_tok.sig.clone(),
+        }
+        let ch1: Vec<UcanToken> = [p_tok, c_ttl]
+        let ch2: Vec<UcanToken> = [p_copy2, c_act]
+        let ch3: Vec<UcanToken> = [p_copy3, c_res]
+
+        provide { StructuralSigCap } {
+            let r1 = try verify_delegation_chain(ch1.view_of(), parent_nbf, [])
+            let r2 = try verify_delegation_chain(ch2.view_of(), parent_nbf, [])
+            let r3 = try verify_delegation_chain(ch3.view_of(), parent_nbf, [])
+            r1.is_err() && r2.is_err() && r3.is_err()
+        }
+    }
+}
+
+test "ucan_rejects_expired_not_yet_valid_revoked_and_linkage_mismatch" {
+    let base = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]}]}"
+    let rev = "{\"now\":200,\"autoTag\":true,\"revoked\":[\"n1\"],\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]}]}"
+    let exp = "{\"now\":500,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]}]}"
+    let nbf = "{\"now\":99,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]}]}"
+    let link = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo/**\"]},{\"version\":\"1.0.0\",\"iss\":\"did:key:eve\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"n2\",\"caps\":[\"fs:read:/repo/src/a.blood\"]}]}"
+    assert ucan_verify_json(base).contains("\"valid\":true")
+    assert ucan_verify_json(rev).contains("\"code\":\"revoked\"")
+    assert ucan_verify_json(exp).contains("\"code\":\"expired\"")
+    assert ucan_verify_json(nbf).contains("\"code\":\"not_yet_valid\"")
+    assert ucan_verify_json(link).contains("\"code\":\"linkage_mismatch\"")
+}
+
+test "ucan_depth_exhausted_multicap_colon_confusion_ctrl_char_and_bad_now" {
+    // 1. DepthExhausted
+    let p0 = issue_permit("did:key:root", Capability { scheme: "fs", action: "read", resource: "/repo/**" }, 10u64, 100u64, "d0", 0u64)
+    let ex = try delegate_once(move p0, "did:key:child", Capability { scheme: "fs", action: "read", resource: "/repo/a" }, 10u64, 100u64, "d1")
+    match ex {
+        .Err(e) => assert ucan_error_code(e) == "depth_exhausted"
+        .Ok((_tok, rem)) => {
+            let _ = revoke_permit(move rem)
+            assert false
+        }
+    }
+
+    // 2. Multi-cap arrays: valid subset passes; one widened cap rejects entire chain
+    let mc_ok = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"m1\",\"caps\":[\"fs:read:/repo/**\",\"net:get:/api/**\"]},{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"m2\",\"caps\":[\"fs:read:/repo/src/lib.blood\",\"net:get:/api/v1/status\"]}]}"
+    assert ucan_verify_json(mc_ok).contains("\"valid\":true")
+
+    let mc_bad = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"m1\",\"caps\":[\"fs:read:/repo/**\",\"net:get:/api/**\"]},{\"version\":\"1.0.0\",\"iss\":\"did:key:a\",\"aud\":\"did:key:b\",\"nbf\":150,\"exp\":400,\"nonce\":\"m2\",\"caps\":[\"fs:read:/repo/src/lib.blood\",\"net:post:/api/v1/status\"]}]}"
+    assert ucan_verify_json(mc_bad).contains("\"code\":\"scope_escalation\"")
+
+    // 3. Colon confusion rejected in object-form caps
+    let colon = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"c1\",\"caps\":[{\"scheme\":\"fs:read\",\"action\":\"x\",\"resource\":\"/repo\"}]}]}"
+    assert ucan_verify_json(colon).contains("\"code\":\"bad_capability\"")
+
+    // 4. Control character in resource rejected
+    assert has_unsafe_path_bytes("/repo/a\nb")
+    let ctrl = "{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"x1\",\"caps\":[\"fs:read:/repo/a\\nb\"]}]}"
+    assert ucan_verify_json(ctrl).contains("\"code\":\"path_traversal\"")
+
+    // 5. Wrong JSON type for `now` rejected fail-closed
+    let bad_now = "{\"now\":\"not-a-number\",\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:root\",\"aud\":\"did:key:a\",\"nbf\":0,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"]}]}"
+    assert ucan_verify_json(bad_now).contains("\"code\":\"bad_json\"")
+
+    // 6. ChainTooDeep (>16 tokens)
+    let deep = std.bytes.Bytes.with_capacity(4096u64)
+    deep.push_str("{\"now\":200,\"autoTag\":true,\"chain\":[")
+    let i: u64 = 0u64
+    while i < 18u64 {
+        if i > 0u64 { deep.push_byte(44u8) }
+        deep.push_str("{\"version\":\"1.0.0\",\"iss\":\"did:key:n$i\",\"aud\":\"did:key:n${i + 1u64}\",\"nbf\":100,\"exp\":500,\"nonce\":\"z$i\",\"caps\":[\"fs:read:/repo/**\"]}")
+        i += 1u64
+    }
+    deep.push_str("]}")
+    assert ucan_verify_json(deep.view_of()).contains("\"code\":\"chain_too_deep\"")
+}
+

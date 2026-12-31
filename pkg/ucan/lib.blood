@@ -1,0 +1,739 @@
+namespace blood_ucan
+
+// UCAN v1 / Biscuit-style attenuated capability token verifier with compile-time
+// `linear struct DelegationPermit` single-use delegation authority.
+//
+// SECURITY NOTE: The bundled `StructuralSigCap` layer performs NON-CRYPTOGRAPHIC
+// structural envelope hashing (SHA-256 digest tag check) only. Callers MUST
+// provide a real cryptographic verifier layer (e.g., Ed25519 via `crypto.awslc`
+// or WebCrypto) over `VerifySigCap` for production authentication.
+
+pub const VERSION: str = "0.1.0"
+pub const UCAN_SPEC_VERSION: str = "1.0.0"
+pub const MAX_CHAIN_DEPTH: u64 = 16u64
+
+@derive(Show, Eq)
+pub struct Capability {
+    pub scheme: str,
+    pub action: str,
+    pub resource: str,
+}
+
+@derive(Show, Eq)
+pub struct UcanToken {
+    pub version: str,
+    pub iss: str,
+    pub aud: str,
+    pub nbf: u64,
+    pub exp: u64,
+    pub nonce: str,
+    pub caps: Vec<Capability>,
+    pub sig: str,
+}
+
+/// Compile-time linear single-use delegation permit.
+/// Blood's linearity checker prevents reusing or silently dropping a permit:
+/// every instance must be passed `move` to `delegate_once` or `revoke_permit`.
+pub linear struct DelegationPermit {
+    pub issuer: str,
+    pub resource: str,
+    pub action: str,
+    pub scheme: str,
+    pub nbf: u64,
+    pub exp: u64,
+    pub nonce: str,
+    pub depth_remaining: u64,
+}
+
+@derive(Show, Eq)
+pub enum UcanError {
+    EmptyChain,
+    ChainTooDeep { len: u64 },
+    BadVersion { version: str },
+    BadCapability { detail: str },
+    PathTraversal { resource: str },
+    InvalidTimeWindow { nbf: u64, exp: u64 },
+    NotYetValid { nbf: u64, now: u64 },
+    Expired { exp: u64, now: u64 },
+    Revoked { nonce: str },
+    LinkageMismatch { expected_iss: str, actual_iss: str },
+    TimeEscalation { detail: str },
+    ScopeEscalation { parent_cap: str, child_cap: str },
+    SignatureRejected { issuer: str },
+    BadJson { detail: str },
+    DepthExhausted,
+}
+
+pub fn ucan_error_code(e: UcanError) -> str {
+    match e {
+        .EmptyChain => "empty_chain"
+        .ChainTooDeep { .. } => "chain_too_deep"
+        .BadVersion { .. } => "bad_version"
+        .BadCapability { .. } => "bad_capability"
+        .PathTraversal { .. } => "path_traversal"
+        .InvalidTimeWindow { .. } => "invalid_time_window"
+        .NotYetValid { .. } => "not_yet_valid"
+        .Expired { .. } => "expired"
+        .Revoked { .. } => "revoked"
+        .LinkageMismatch { .. } => "linkage_mismatch"
+        .TimeEscalation { .. } => "time_escalation"
+        .ScopeEscalation { .. } => "scope_escalation"
+        .SignatureRejected { .. } => "signature_rejected"
+        .BadJson { .. } => "bad_json"
+        .DepthExhausted => "depth_exhausted"
+    }
+}
+
+pub fn ucan_error_detail(e: UcanError) -> str {
+    match e {
+        .EmptyChain => "token chain must contain at least one token"
+        .ChainTooDeep { len } => "chain depth $len exceeds maximum $MAX_CHAIN_DEPTH"
+        .BadVersion { version } => "unsupported UCAN version: $version"
+        .BadCapability { detail } => detail.clone()
+        .PathTraversal { resource } => "path traversal or unsafe segment rejected: $resource"
+        .InvalidTimeWindow { nbf, exp } => "invalid time window: nbf=$nbf >= exp=$exp"
+        .NotYetValid { nbf, now } => "token not yet valid: nbf=$nbf > now=$now"
+        .Expired { exp, now } => "token expired: exp=$exp <= now=$now"
+        .Revoked { nonce } => "token nonce revoked: $nonce"
+        .LinkageMismatch { expected_iss, actual_iss } => "expected issuer '$expected_iss', got '$actual_iss'"
+        .TimeEscalation { detail } => detail.clone()
+        .ScopeEscalation { parent_cap, child_cap } => "cannot escalate '$parent_cap' -> '$child_cap'"
+        .SignatureRejected { issuer } => "signature verification failed for issuer '$issuer'"
+        .BadJson { detail } => detail.clone()
+        .DepthExhausted => "delegation depth exhausted"
+    }
+}
+
+/// Pluggable signature verifier algebraic effect.
+pub service VerifySigCap {
+    fn verify(issuer: str, payload: [u8], signature: str) -> bool
+    fn mode_label() -> str
+    fn is_cryptographic() -> bool
+}
+
+/// NON-CRYPTOGRAPHIC structural verifier checking `sha256-struct:<hex>` digest envelope.
+/// Provided for local testing, demos, and structural pipeline verification ONLY.
+pub layer StructuralSigCap: VerifySigCap {
+    fn verify(_issuer: str, payload: [u8], signature: str) -> bool {
+        if !signature.starts_with("sha256-struct:") {
+            return false
+        }
+        let expected_hex = std.enc.hex_32(std.crypto.sha256(payload))
+        let got_hex = signature[14u64..signature.len()]
+        std.crypto.ct_eq(std.bytes.of_str(expected_hex).view_of(), std.bytes.of_str(got_hex).view_of())
+    }
+    fn mode_label() -> str { "structural_non_cryptographic" }
+    fn is_cryptographic() -> bool { false }
+}
+
+/// Fail-closed signature verifier rejecting all signatures.
+pub layer DenyAllSigCap: VerifySigCap {
+    fn verify(_issuer: str, _payload: [u8], _signature: str) -> bool { false }
+    fn mode_label() -> str { "deny_all" }
+    fn is_cryptographic() -> bool { true }
+}
+
+/// Structural signing helper matching `StructuralSigCap` (NON-CRYPTOGRAPHIC — testing/demo only).
+pub fn structural_tag_token(tok: UcanToken) -> str {
+    let payload = canonical_token_payload(tok)
+    let hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    "sha256-struct:$hex"
+}
+
+// ============================================================================
+// Capability Parsing & Monotonic Attenuation Rules
+// ============================================================================
+
+pub fn format_cap(c: Capability) -> str {
+    "${c.scheme}:${c.action}:${c.resource}"
+}
+
+pub fn has_unsafe_path_bytes(res: str) -> bool {
+    let b: [u8] = res
+    if b.len() == 0u64 {
+        return true
+    }
+    // Reject control bytes (including NUL, CR, LF, DEL) and backslashes
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 || b[i] == 92u8 {
+            return true
+        }
+        i += 1u64
+    }
+    let lower = std.text.ascii_lower_str(res)
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return true
+    }
+    if res.contains("//") {
+        return true
+    }
+    let segs = res.split("/")
+    let j: u64 = 0u64
+    while j < segs.len() {
+        if segs[j] == ".." || segs[j] == "." {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Parses `"scheme:action:resource"` (e.g. `"fs:read:/repo/src/*.blood"`).
+pub fn parse_cap(s: str) -> Capability fails { UcanError } {
+    let c1 = s.find(":") catch { NotFound { .. } => fail .BadCapability { detail: "missing scheme separator in '$s'" } }
+    let rest = s[(c1 + 1u64)..s.len()]
+    let c2 = rest.find(":") catch { NotFound { .. } => fail .BadCapability { detail: "missing action separator in '$s'" } }
+    let scheme = s[0u64..c1]
+    let action = rest[0u64..c2]
+    let resource = rest[(c2 + 1u64)..rest.len()]
+    if scheme.is_empty() || action.is_empty() || resource.is_empty() {
+        fail .BadCapability { detail: "empty scheme, action, or resource in '$s'" }
+    }
+    if scheme.contains(":") || action.contains(":") {
+        fail .BadCapability { detail: "scheme and action must not contain ':' in '$s'" }
+    }
+    if has_unsafe_path_bytes(resource) {
+        fail .PathTraversal { resource: resource.clone() }
+    }
+    Capability { scheme: scheme.clone(), action: action.clone(), resource: resource.clone() }
+}
+
+/// Monotonic action attenuation lattice:
+/// - `*` covers any action
+/// - `admin` covers `admin`, `write`, `read`, `execute`, `list`, `delete`
+/// - `write` covers `write` and `read`
+/// - `read` covers `read` and `list`
+/// - any action covers itself
+/// Widening (e.g., `read` -> `write`, `write` -> `delete`, `read` -> `*`) is strictly forbidden.
+pub fn action_attenuates(parent_action: str, child_action: str) -> bool {
+    if parent_action == "*" {
+        return true
+    }
+    if parent_action == child_action {
+        return true
+    }
+    match parent_action {
+        "admin" => match child_action {
+            "write" | "read" | "execute" | "list" | "delete" => true
+            _ => false
+        }
+        "write" => child_action == "read"
+        "read" => child_action == "list"
+        _ => false
+    }
+}
+
+priv fn match_segment_glob(pattern: str, text: str) -> bool {
+    // Supports single `*` wildcard inside a path segment (e.g. `*.blood`).
+    if pattern == "*" {
+        return text != "**"
+    }
+    if !pattern.contains("*") {
+        return pattern == text
+    }
+    if text.contains("*") {
+        // Only allow narrowing if pattern is strictly more general prefix/suffix match
+        let star = pattern.find("*") catch { NotFound { .. } => return false }
+        let p_pre = pattern[0u64..star]
+        let p_suf = pattern[(star + 1u64)..pattern.len()]
+        let t_star = text.find("*") catch { NotFound { .. } => return false }
+        let t_pre = text[0u64..t_star]
+        let t_suf = text[(t_star + 1u64)..text.len()]
+        return t_pre.starts_with(p_pre) && t_suf.ends_with(p_suf)
+    }
+    let star = pattern.find("*") catch { NotFound { .. } => return false }
+    let pre = pattern[0u64..star]
+    let suf = pattern[(star + 1u64)..pattern.len()]
+    text.len() >= pre.len() + suf.len() && text.starts_with(pre) && text.ends_with(suf)
+}
+
+/// Checks whether `child_res` is strictly equal to or narrower than `parent_res`.
+/// Rejects path traversal (`..`, `.`, `%2e`, `\`, `//`, NUL) on both sides.
+pub fn resource_attenuates(parent_res: str, child_res: str) -> bool {
+    if has_unsafe_path_bytes(parent_res) || has_unsafe_path_bytes(child_res) {
+        return false
+    }
+    if parent_res == child_res {
+        return true
+    }
+    let p_segs = parent_res.split("/")
+    let c_segs = child_res.split("/")
+    let i: u64 = 0u64
+    while i < p_segs.len() {
+        let ps = p_segs[i]
+        if ps == "**" {
+            // `**` must be final segment to avoid ambiguous widening
+            return i + 1u64 == p_segs.len() && c_segs.len() >= i
+        }
+        if i >= c_segs.len() {
+            return false
+        }
+        let cs = c_segs[i]
+        if cs == "**" {
+            return false
+        }
+        if !match_segment_glob(ps, cs) {
+            return false
+        }
+        i += 1u64
+    }
+    i == c_segs.len()
+}
+
+pub fn attenuates_cap(parent: Capability, child: Capability) -> bool {
+    if parent.scheme != child.scheme {
+        return false
+    }
+    if !action_attenuates(parent.action, child.action) {
+        return false
+    }
+    resource_attenuates(parent.resource, child.resource)
+}
+
+pub fn parent_set_allows(parent_caps: [Capability], child: Capability) -> bool {
+    let i: u64 = 0u64
+    while i < parent_caps.len() {
+        if attenuates_cap(parent_caps[i], child) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ============================================================================
+// Linear Single-Use Delegation Permit Operations
+// ============================================================================
+
+/// Issues a new linear single-use delegation permit.
+pub fn issue_permit(
+    issuer: str,
+    cap: Capability,
+    nbf: u64,
+    exp: u64,
+    nonce: str,
+    depth_remaining: u64,
+) -> DelegationPermit {
+    DelegationPermit {
+        issuer: issuer.clone(),
+        resource: cap.resource.clone(),
+        action: cap.action.clone(),
+        scheme: cap.scheme.clone(),
+        nbf,
+        exp,
+        nonce: nonce.clone(),
+        depth_remaining,
+    }
+}
+
+/// Consumes a `DelegationPermit` exactly once to derive an attenuated child `UcanToken`
+/// and a narrowed child `DelegationPermit` (if `depth_remaining > 0`).
+pub fn delegate_once(
+    move permit: DelegationPermit,
+    audience: str,
+    child_cap: Capability,
+    child_nbf: u64,
+    child_exp: u64,
+    child_nonce: str,
+) -> (UcanToken, DelegationPermit) fails { UcanError } {
+    let DelegationPermit { issuer, resource, action, scheme, nbf, exp, nonce: _nonce, depth_remaining } = permit
+    if depth_remaining == 0u64 {
+        fail .DepthExhausted
+    }
+    if child_cap.scheme.is_empty() || child_cap.action.is_empty() || child_cap.scheme.contains(":") || child_cap.action.contains(":") {
+        fail .BadCapability { detail: "invalid child capability scheme/action" }
+    }
+    let parent_cap = Capability {
+        scheme: scheme.clone(),
+        action: action.clone(),
+        resource: resource.clone(),
+    }
+    if has_unsafe_path_bytes(child_cap.resource) {
+        fail .PathTraversal { resource: child_cap.resource.clone() }
+    }
+    if !attenuates_cap(parent_cap, child_cap) {
+        fail .ScopeEscalation {
+            parent_cap: format_cap(parent_cap),
+            child_cap: format_cap(child_cap),
+        }
+    }
+    if child_nbf >= child_exp {
+        fail .InvalidTimeWindow { nbf: child_nbf, exp: child_exp }
+    }
+    if child_nbf < nbf || child_exp > exp {
+        fail .TimeEscalation {
+            detail: "child window [$child_nbf, $child_exp) exceeds parent window [$nbf, $exp)",
+        }
+    }
+    let tok = UcanToken {
+        version: UCAN_SPEC_VERSION,
+        iss: issuer,
+        aud: audience.clone(),
+        nbf: child_nbf,
+        exp: child_exp,
+        nonce: child_nonce.clone(),
+        caps: [Capability { scheme: child_cap.scheme.clone(), action: child_cap.action.clone(), resource: child_cap.resource.clone() }],
+        sig: "",
+    }
+    tok.sig = structural_tag_token(tok)
+    let next_permit = DelegationPermit {
+        issuer: audience.clone(),
+        resource: child_cap.resource.clone(),
+        action: child_cap.action.clone(),
+        scheme: child_cap.scheme.clone(),
+        nbf: child_nbf,
+        exp: child_exp,
+        nonce: child_nonce.clone(),
+        depth_remaining: depth_remaining - 1u64,
+    }
+    (tok, next_permit)
+}
+
+/// Explicitly revokes/discards a linear `DelegationPermit`.
+pub fn revoke_permit(move permit: DelegationPermit) -> str {
+    let DelegationPermit { issuer: _iss, resource: _res, action: _act, scheme: _sch, nbf: _nbf, exp: _exp, nonce, depth_remaining: _d } = permit
+    nonce
+}
+
+// ============================================================================
+// Canonical Encoding & Chain Verification
+// ============================================================================
+
+pub fn canonical_token_payload(tok: UcanToken) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("UCANv1 ")
+    b.push_u64(tok.version.len())
+    b.push_byte(58u8)
+    b.push_str(tok.version)
+    b.push_byte(32u8)
+    b.push_u64(tok.iss.len())
+    b.push_byte(58u8)
+    b.push_str(tok.iss)
+    b.push_byte(32u8)
+    b.push_u64(tok.aud.len())
+    b.push_byte(58u8)
+    b.push_str(tok.aud)
+    b.push_byte(32u8)
+    b.push_u64(tok.nbf)
+    b.push_byte(46u8)
+    b.push_byte(46u8)
+    b.push_u64(tok.exp)
+    b.push_byte(32u8)
+    b.push_u64(tok.nonce.len())
+    b.push_byte(58u8)
+    b.push_str(tok.nonce)
+    b.push_byte(32u8)
+    let i: u64 = 0u64
+    while i < tok.caps.len() {
+        let cap = tok.caps[i]
+        b.push_u64(cap.scheme.len())
+        b.push_byte(58u8)
+        b.push_str(cap.scheme)
+        b.push_byte(47u8)
+        b.push_u64(cap.action.len())
+        b.push_byte(58u8)
+        b.push_str(cap.action)
+        b.push_byte(47u8)
+        b.push_u64(cap.resource.len())
+        b.push_byte(58u8)
+        b.push_str(cap.resource)
+        b.push_byte(44u8)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn is_revoked(nonce: str, revocations: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < revocations.len() {
+        if revocations[i] == nonce {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Verifies an entire root-to-leaf UCAN delegation chain:
+/// 1. Non-empty, depth <= `MAX_CHAIN_DEPTH`
+/// 2. Supported version (`1.0.0`)
+/// 3. Valid time window, `nbf <= now < exp`, not revoked
+/// 4. Signature accepted by `VerifySigCap`
+/// 5. Exact issuer/audience linkage (`parent.aud == child.iss`)
+/// 6. Monotonic TTL (`child.nbf >= parent.nbf && child.exp <= parent.exp`)
+/// 7. Monotonic capability attenuation (`parent.caps` covers every `child.cap`)
+pub fn verify_delegation_chain(
+    chain: [UcanToken],
+    now: u64,
+    revocations: [str],
+) -> u64 needs { VerifySigCap } fails { UcanError } {
+    if chain.len() == 0u64 {
+        fail .EmptyChain
+    }
+    if chain.len() > MAX_CHAIN_DEPTH {
+        fail .ChainTooDeep { len: chain.len() }
+    }
+    let i: u64 = 0u64
+    while i < chain.len() {
+        let tok = chain[i]
+        if tok.version != UCAN_SPEC_VERSION {
+            fail .BadVersion { version: tok.version.clone() }
+        }
+        if tok.nbf >= tok.exp {
+            fail .InvalidTimeWindow { nbf: tok.nbf, exp: tok.exp }
+        }
+        if now < tok.nbf {
+            fail .NotYetValid { nbf: tok.nbf, now }
+        }
+        if now >= tok.exp {
+            fail .Expired { exp: tok.exp, now }
+        }
+        if is_revoked(tok.nonce, revocations) {
+            fail .Revoked { nonce: tok.nonce.clone() }
+        }
+        let j: u64 = 0u64
+        while j < tok.caps.len() {
+            if tok.caps[j].scheme.is_empty() || tok.caps[j].action.is_empty() || tok.caps[j].scheme.contains(":") || tok.caps[j].action.contains(":") {
+                fail .BadCapability { detail: "invalid capability scheme/action" }
+            }
+            if has_unsafe_path_bytes(tok.caps[j].resource) {
+                fail .PathTraversal { resource: tok.caps[j].resource.clone() }
+            }
+            j += 1u64
+        }
+        let payload = canonical_token_payload(tok)
+        if !VerifySigCap.verify(tok.iss, payload.view_of(), tok.sig) {
+            fail .SignatureRejected { issuer: tok.iss.clone() }
+        }
+        if i > 0u64 {
+            let parent = chain[i - 1u64]
+            if parent.aud != tok.iss {
+                fail .LinkageMismatch { expected_iss: parent.aud.clone(), actual_iss: tok.iss.clone() }
+            }
+            if tok.nbf < parent.nbf {
+                fail .TimeEscalation { detail: "child nbf (${tok.nbf}) precedes parent nbf (${parent.nbf})" }
+            }
+            if tok.exp > parent.exp {
+                fail .TimeEscalation { detail: "child exp (${tok.exp}) exceeds parent exp (${parent.exp})" }
+            }
+            let k: u64 = 0u64
+            while k < tok.caps.len() {
+                if !parent_set_allows(parent.caps.view_of(), tok.caps[k]) {
+                    let parent_desc = if parent.caps.len() > 0u64 {
+                        format_cap(parent.caps[0u64])
+                    } else {
+                        "<empty>"
+                    }
+                    fail .ScopeEscalation {
+                        parent_cap: parent_desc,
+                        child_cap: format_cap(tok.caps[k]),
+                    }
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    chain.len()
+}
+
+// ============================================================================
+// JSON Entrypoint (CLI / WASM)
+// ============================================================================
+
+priv fn parse_token_cursor(c: std.json.Cursor) -> UcanToken fails { UcanError } {
+    let version = (c.opt_str("version") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad version field" } }) ?? UCAN_SPEC_VERSION
+    let iss = (c.opt_str("iss") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad iss field" } }) ?? { fail .BadJson { detail: "missing iss" } }
+    let aud = (c.opt_str("aud") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad aud field" } }) ?? { fail .BadJson { detail: "missing aud" } }
+    let nbf = c.u64_or("nbf", 0u64) catch { std.json.Bad { .. } => fail .BadJson { detail: "bad nbf" } }
+    let exp = (c.opt_u64("exp") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad exp" } }) ?? { fail .BadJson { detail: "missing exp" } }
+    let nonce = (c.opt_str("nonce") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad nonce" } }) ?? ""
+    let sig = (c.opt_str("sig") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad sig" } }) ?? ""
+    let caps: Vec<Capability> = []
+    let caps_cur = c.opt_field("caps") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad caps" } }
+    if caps_cur is .Some(arr) {
+        let it = arr
+        let idx: u64 = 0u64
+        while idx < 64u64 {
+            let elem = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap element" } }
+            let .Some(ec) = elem else { break }
+            let kind = ec.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap kind" } }
+            if kind == .Str {
+                let cs = ec.as_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap str" } }
+                caps.push(parse_cap(cs)?)
+            } else if kind == .Object {
+                let scheme = (ec.opt_str("scheme") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.scheme" } }) ?? ""
+                let action = (ec.opt_str("action") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.action" } }) ?? ""
+                let resource = (ec.opt_str("resource") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.resource" } }) ?? ""
+                if scheme.is_empty() || action.is_empty() || resource.is_empty() {
+                    fail .BadCapability { detail: "capability object requires scheme, action, resource" }
+                }
+                if scheme.contains(":") || action.contains(":") {
+                    fail .BadCapability { detail: "capability scheme and action must not contain ':'" }
+                }
+                if has_unsafe_path_bytes(resource) {
+                    fail .PathTraversal { resource: resource.clone() }
+                }
+                caps.push(Capability { scheme, action, resource })
+            } else {
+                fail .BadCapability { detail: "capability must be string or object" }
+            }
+            idx += 1u64
+        }
+    }
+    UcanToken { version, iss, aud, nbf, exp, nonce, caps, sig }
+}
+
+priv fn write_ucan_result(
+    ok: bool,
+    links: u64,
+    mode: str,
+    crypto: bool,
+    err_code: str,
+    err_detail: str,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"protocol\":\"ucan-1.0\",\"valid\":")
+    out.push_str(if ok { "true" } else { "false" })
+    out.push_str(",\"chainLength\":")
+    out.push_u64(links)
+    out.push_str(",\"verifierMode\":")
+    std.json.push_str(mut out, mode)
+    out.push_str(",\"cryptographicVerification\":")
+    out.push_str(if crypto { "true" } else { "false" })
+    out.push_str(",\"warning\":\"Structural verifier only; provide crypto.awslc/WebCrypto over VerifySigCap in production.\"")
+    if err_code.is_empty() {
+        out.push_str(",\"error\":null}")
+    } else {
+        out.push_str(",\"error\":{\"code\":")
+        std.json.push_str(mut out, err_code)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, err_detail)
+        out.push_str("}}")
+    }
+}
+
+/// JSON entrypoint: `{"now":1700000100,"revoked":["n0"],"autoTag":false,"chain":[{...}]}`.
+/// When `autoTag` is `true` and a token omits `sig`, computes the NON-CRYPTOGRAPHIC structural tag
+/// for interactive browser/CLI exploration (explicitly marked `cryptographicVerification: false`).
+pub fn ucan_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let cur = std.json.Cursor.new(input)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed JSON", mut out)
+            return
+        }
+    }
+    if k != .Object {
+        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "expected JSON object", mut out)
+        return
+    }
+    let chk = std.json.Cursor.new(input)
+    chk.skip_value() catch {
+        std.json.Bad { .. } => {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed JSON object", mut out)
+            return
+        }
+    }
+    if !chk.at_end() {
+        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "trailing bytes after JSON object", mut out)
+        return
+    }
+
+    let now: u64 = match (try cur.opt_u64("now")) {
+        .Ok(.Some(n)) => n
+        .Ok(.None) => 1700000100u64
+        .Err(_) => {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "now must be unsigned integer", mut out)
+            return
+        }
+    }
+    let auto_tag: bool = match (try cur.opt_field("autoTag")) {
+        .Ok(.Some(fc)) => match (try fc.as_bool()) {
+            .Ok(b) => b
+            .Err(_) => {
+                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "autoTag must be boolean", mut out)
+                return
+            }
+        }
+        .Ok(.None) => false
+        .Err(_) => {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid autoTag field", mut out)
+            return
+        }
+    }
+    let deny_mode: bool = match (try cur.opt_field("denySignatures")) {
+        .Ok(.Some(fc)) => match (try fc.as_bool()) {
+            .Ok(b) => b
+            .Err(_) => {
+                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "denySignatures must be boolean", mut out)
+                return
+            }
+        }
+        .Ok(.None) => false
+        .Err(_) => {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid denySignatures field", mut out)
+            return
+        }
+    }
+    let revoked: Vec<str> = []
+    if (cur.opt_field("revoked") catch { std.json.Bad { .. } => .None }) is .Some(rarr) {
+        let rit = rarr
+        let ridx: u64 = 0u64
+        while ridx < 128u64 {
+            let el = rit.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = el else { break }
+            if (try ec.as_str()) is .Ok(rs) {
+                revoked.push(rs)
+            }
+            ridx += 1u64
+        }
+    }
+
+    let chain: Vec<UcanToken> = []
+    let chain_cur = cur.opt_field("chain") catch { std.json.Bad { .. } => .None }
+    if chain_cur is .Some(carr) {
+        let cit = carr
+        let cidx: u64 = 0u64
+        while cidx < 32u64 {
+            let el = cit.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = el else { break }
+            let tok = try { parse_token_cursor(ec)? } catch {
+                e => {
+                    write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
+                    return
+                }
+            }
+            if auto_tag && tok.sig.is_empty() {
+                tok.sig = structural_tag_token(tok)
+            }
+            chain.push(move tok)
+            cidx += 1u64
+        }
+    }
+
+    if deny_mode {
+        provide { DenyAllSigCap } {
+            let v = try verify_delegation_chain(chain.view_of(), now, revoked.view_of())
+            match v {
+                .Ok(n) => write_ucan_result(true, n, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
+                .Err(e) => write_ucan_result(false, chain.len(), VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), ucan_error_code(e), ucan_error_detail(e), mut out)
+            }
+        }
+    } else {
+        provide { StructuralSigCap } {
+            let v = try verify_delegation_chain(chain.view_of(), now, revoked.view_of())
+            match v {
+                .Ok(n) => write_ucan_result(true, n, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
+                .Err(e) => write_ucan_result(false, chain.len(), VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), ucan_error_code(e), ucan_error_detail(e), mut out)
+            }
+        }
+    }
+}
+
+pub fn ucan_verify_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    ucan_verify_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

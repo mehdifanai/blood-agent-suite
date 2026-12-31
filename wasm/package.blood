@@ -1,0 +1,23 @@
+Package {
+    name: "blood_agent_suite_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "dap_dispatch",
+            "agui_reduce",
+            "ucan_verify_chain",
+            "statechart_check",
+            "intoto_verify",
+            "agent_mesh_route",
+        ]
+    }
+    deps: [
+        Dep { name: "blood_dap", source: .Path { path: "../pkg/dap" }, caps: [] }
+        Dep { name: "blood_agui", source: .Path { path: "../pkg/agui" }, caps: [] }
+        Dep { name: "blood_ucan", source: .Path { path: "../pkg/ucan" }, caps: [] }
+        Dep { name: "blood_statechart", source: .Path { path: "../pkg/statechart" }, caps: [] }
+        Dep { name: "blood_intoto", source: .Path { path: "../pkg/intoto" }, caps: [] }
+        Dep { name: "blood_agent_mesh", source: .Path { path: "../pkg/agent_mesh" }, caps: [] }
+    ]
+}

@@ -1,0 +1,1253 @@
+namespace blood_dap
+
+// Debug Adapter Protocol (DAP) 1.68 streaming framer, typed message codecs,
+// compile-time capability effects, and lifecycle state machine.
+// Zero host capabilities (`caps: []`), zero FFI.
+
+pub const VERSION: str = "0.1.0"
+pub const DAP_SPEC_VERSION: str = "1.68"
+pub const MAX_HEADER_BYTES: u64 = 16384u64
+pub const MAX_BODY_BYTES: u64 = 16777216u64
+
+@derive(Copy, Eq, Show)
+pub enum DapMessageKind {
+    Request,
+    Response,
+    Event,
+    ReverseRequest,
+}
+
+pub fn message_kind_str(k: DapMessageKind) -> str {
+    match k {
+        .Request => "request"
+        .Response => "response"
+        .Event => "event"
+        .ReverseRequest => "reverse_request"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DapSessionState {
+    Created,
+    Initialized,
+    Launched,
+    Stopped,
+    Running,
+    Terminated,
+}
+
+pub fn session_state_str(s: DapSessionState) -> str {
+    match s {
+        .Created => "created"
+        .Initialized => "initialized"
+        .Launched => "launched"
+        .Stopped => "stopped"
+        .Running => "running"
+        .Terminated => "terminated"
+    }
+}
+
+pub fn parse_session_state_opt(s: str) -> Option<DapSessionState> {
+    match s {
+        "created" => .Some(.Created)
+        "initialized" => .Some(.Initialized)
+        "launched" => .Some(.Launched)
+        "stopped" => .Some(.Stopped)
+        "running" => .Some(.Running)
+        "terminated" => .Some(.Terminated)
+        _ => .None
+    }
+}
+
+pub fn parse_session_state(s: str) -> DapSessionState {
+    parse_session_state_opt(s) ?? .Created
+}
+
+@derive(Show, Eq)
+pub enum DapError {
+    MissingHeaderEnd,
+    HeaderTooLarge { size: u64 },
+    MissingContentLength,
+    InvalidContentLength { detail: str },
+    ConflictingContentLength,
+    BodyTooLarge { declared: u64 },
+    TruncatedBody { expected: u64, available: u64 },
+    InvalidUtf8,
+    BadJson { detail: str },
+    InvalidMessage { detail: str },
+    UnsupportedCommand { command: str },
+    SessionNotReady { state: str, command: str },
+    SessionTerminated { command: str },
+    CapabilityDenied { cap: str, command: str },
+}
+
+pub fn dap_error_code(e: DapError) -> str {
+    match e {
+        .MissingHeaderEnd => "missing_header_end"
+        .HeaderTooLarge { .. } => "header_too_large"
+        .MissingContentLength => "missing_content_length"
+        .InvalidContentLength { .. } => "invalid_content_length"
+        .ConflictingContentLength => "conflicting_content_length"
+        .BodyTooLarge { .. } => "body_too_large"
+        .TruncatedBody { .. } => "truncated_body"
+        .InvalidUtf8 => "invalid_utf8"
+        .BadJson { .. } => "bad_json"
+        .InvalidMessage { .. } => "invalid_message"
+        .UnsupportedCommand { .. } => "unsupported_command"
+        .SessionNotReady { .. } => "session_not_ready"
+        .SessionTerminated { .. } => "session_terminated"
+        .CapabilityDenied { .. } => "capability_denied"
+    }
+}
+
+pub fn dap_error_detail(e: DapError) -> str {
+    match e {
+        .MissingHeaderEnd => "missing CRLFCRLF header terminator"
+        .HeaderTooLarge { size } => "header exceeded limit ($size bytes)"
+        .MissingContentLength => "missing Content-Length header"
+        .InvalidContentLength { detail } => detail.clone()
+        .ConflictingContentLength => "duplicate conflicting Content-Length headers"
+        .BodyTooLarge { declared } => "declared body too large ($declared bytes)"
+        .TruncatedBody { expected, available } => "truncated body: expected $expected bytes, got $available"
+        .InvalidUtf8 => "invalid UTF-8 payload"
+        .BadJson { detail } => detail.clone()
+        .InvalidMessage { detail } => detail.clone()
+        .UnsupportedCommand { command } => "unsupported DAP command: $command"
+        .SessionNotReady { state, command } => "command '$command' disallowed in session state '$state'"
+        .SessionTerminated { command } => "command '$command' disallowed after session terminated"
+        .CapabilityDenied { cap, command } => "capability '$cap' denied for command '$command'"
+    }
+}
+
+@derive(Show, Eq)
+pub struct DapFrame {
+    pub body: str,
+    pub content_length: u64,
+    pub consumed: u64,
+}
+
+@derive(Show, Eq)
+pub struct DapBreakpoint {
+    pub id: u64,
+    pub verified: bool,
+    pub line: u64,
+    pub source_path: str,
+}
+
+@derive(Show, Eq)
+pub struct DapThread {
+    pub id: u64,
+    pub name: str,
+}
+
+@derive(Show, Eq)
+pub struct DapStackFrame {
+    pub id: u64,
+    pub name: str,
+    pub source_path: str,
+    pub line: u64,
+    pub column: u64,
+}
+
+@derive(Show, Eq)
+pub struct DapScope {
+    pub name: str,
+    pub variables_reference: u64,
+    pub expensive: bool,
+}
+
+@derive(Show, Eq)
+pub struct DapVariable {
+    pub name: str,
+    pub value: str,
+    pub var_type: str,
+    pub variables_reference: u64,
+}
+
+@derive(Show, Eq)
+pub struct DapSession {
+    pub state: DapSessionState,
+    pub next_seq: u64,
+    pub client_id: str,
+    pub adapter_id: str,
+    pub active_program: str,
+    pub breakpoints_count: u64,
+    pub supports_run_in_terminal: bool,
+}
+
+pub fn new_session() -> DapSession {
+    DapSession {
+        state: .Created,
+        next_seq: 1u64,
+        client_id: "",
+        adapter_id: "blood-dap",
+        active_program: "",
+        breakpoints_count: 0u64,
+        supports_run_in_terminal: true,
+    }
+}
+
+@derive(Show, Eq)
+pub struct DapMessage {
+    pub seq: u64,
+    pub kind: DapMessageKind,
+    pub name: str,
+    pub request_seq: u64,
+    pub success: bool,
+    pub raw_body: str,
+}
+
+@derive(Show, Eq)
+pub struct DapDispatchResult {
+    pub ok: bool,
+    pub message_kind: str,
+    pub command: str,
+    pub state_before: DapSessionState,
+    pub state_after: DapSessionState,
+    pub response_json: str,
+    pub framed_response: str,
+    pub error_code: str,
+    pub error_detail: str,
+}
+
+// ============================================================================
+// Compile-Time Algebraic Capability Effects
+// ============================================================================
+
+pub service ProcessCap {
+    fn launch_target(program: str) -> bool
+    fn attach_target(process_id: u64) -> bool
+    fn disconnect_target(terminate: bool) -> bool
+    fn run_in_terminal(cwd: str, args_count: u64) -> u64
+}
+
+pub service BreakpointCap {
+    fn set_breakpoints(source_path: str, lines: [u64]) -> Vec<DapBreakpoint>
+}
+
+pub service MemoryReadCap {
+    fn read_threads() -> Vec<DapThread>
+    fn read_stack(thread_id: u64) -> Vec<DapStackFrame>
+    fn read_scopes(frame_id: u64) -> Vec<DapScope>
+    fn read_variables(variables_reference: u64) -> Vec<DapVariable>
+}
+
+pub service EvalCap {
+    fn evaluate(expression: str, frame_id: u64, context: str) -> str
+}
+
+/// Deterministic in-memory mock layers for pure tests and browser WASM demos.
+pub layer MockProcessCap: ProcessCap {
+    fn launch_target(program: str) -> bool { !program.is_empty() }
+    fn attach_target(process_id: u64) -> bool { process_id > 0u64 }
+    fn disconnect_target(_terminate: bool) -> bool { true }
+    fn run_in_terminal(_cwd: str, args_count: u64) -> u64 {
+        if args_count > 0u64 { 4242u64 } else { 0u64 }
+    }
+}
+
+pub layer MockBreakpointCap: BreakpointCap {
+    fn set_breakpoints(source_path: str, lines: [u64]) -> Vec<DapBreakpoint> {
+        let out: Vec<DapBreakpoint> = []
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let ln = lines[i]
+            out.push(DapBreakpoint {
+                id: i + 1u64,
+                verified: ln > 0u64 && !source_path.is_empty(),
+                line: ln,
+                source_path: source_path.clone(),
+            })
+            i += 1u64
+        }
+        out
+    }
+}
+
+pub layer MockMemoryReadCap: MemoryReadCap {
+    fn read_threads() -> Vec<DapThread> {
+        [
+            DapThread { id: 1u64, name: "main" },
+            DapThread { id: 2u64, name: "worker-1" },
+        ]
+    }
+    fn read_stack(_thread_id: u64) -> Vec<DapStackFrame> {
+        [
+            DapStackFrame { id: 10u64, name: "step_loop", source_path: "src/main.blood", line: 42u64, column: 5u64 },
+            DapStackFrame { id: 11u64, name: "main", source_path: "src/main.blood", line: 12u64, column: 1u64 },
+        ]
+    }
+    fn read_scopes(frame_id: u64) -> Vec<DapScope> {
+        [
+            DapScope { name: "Locals", variables_reference: frame_id * 10u64 + 1u64, expensive: false },
+            DapScope { name: "Globals", variables_reference: frame_id * 10u64 + 2u64, expensive: true },
+        ]
+    }
+    fn read_variables(_variables_reference: u64) -> Vec<DapVariable> {
+        [
+            DapVariable { name: "count", value: "7", var_type: "u64", variables_reference: 0u64 },
+            DapVariable { name: "state", value: "\"ready\"", var_type: "str", variables_reference: 0u64 },
+        ]
+    }
+}
+
+pub layer MockEvalCap: EvalCap {
+    fn evaluate(expression: str, frame_id: u64, context: str) -> str {
+        if expression == "count + 1" {
+            "8"
+        } else if expression == "state" {
+            "\"ready\""
+        } else {
+            "<eval:$context#f$frame_id:$expression>"
+        }
+    }
+}
+
+/// Fail-closed capability layers denying every privileged adapter action.
+pub layer DeniedProcessCap: ProcessCap {
+    fn launch_target(_program: str) -> bool { false }
+    fn attach_target(_process_id: u64) -> bool { false }
+    fn disconnect_target(_terminate: bool) -> bool { false }
+    fn run_in_terminal(_cwd: str, _args_count: u64) -> u64 { 0u64 }
+}
+
+pub layer DeniedBreakpointCap: BreakpointCap {
+    fn set_breakpoints(_source_path: str, _lines: [u64]) -> Vec<DapBreakpoint> { [] }
+}
+
+pub layer DeniedMemoryReadCap: MemoryReadCap {
+    fn read_threads() -> Vec<DapThread> { [] }
+    fn read_stack(_thread_id: u64) -> Vec<DapStackFrame> { [] }
+    fn read_scopes(_frame_id: u64) -> Vec<DapScope> { [] }
+    fn read_variables(_variables_reference: u64) -> Vec<DapVariable> { [] }
+}
+
+pub layer DeniedEvalCap: EvalCap {
+    fn evaluate(_expression: str, _frame_id: u64, _context: str) -> str { "" }
+}
+
+// ============================================================================
+// DAP 1.68 `Content-Length` Streaming Framer
+// ============================================================================
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn header_key_eq_ci(raw: [u8], want_lower: str) -> bool {
+    let wb: [u8] = want_lower
+    if raw.len() != wb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < wb.len() {
+        if ascii_lower_byte(raw[i]) != wb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn trim_ascii_slice(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && is_ascii_ws(raw[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(raw[b - 1u64]) {
+        b -= 1u64
+    }
+    (a, b)
+}
+
+priv fn parse_strict_u64_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parses one strict DAP 1.68 `Content-Length: N\r\n...\r\n\r\n<body>` frame starting at `offset`.
+pub fn parse_dap_frame_at(raw: [u8], offset: u64) -> DapFrame fails { DapError } {
+    if offset >= raw.len() {
+        fail .MissingHeaderEnd
+    }
+    let max_end = if raw.len() - offset < MAX_HEADER_BYTES {
+        raw.len()
+    } else {
+        offset + MAX_HEADER_BYTES
+    }
+    // Locate `\r\n\r\n` terminator strictly inside header bound
+    let header_end: u64 = 0u64
+    let found = false
+    let i = offset
+    while i + 3u64 < max_end {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            header_end = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        if raw.len() - offset >= MAX_HEADER_BYTES {
+            fail .HeaderTooLarge { size: raw.len() - offset }
+        }
+        fail .MissingHeaderEnd
+    }
+
+    let has_len = false
+    let content_len: u64 = 0u64
+    let pos = offset
+    while pos < header_end {
+        // Find `\r\n` (or end of header block)
+        let line_end = pos
+        while line_end < header_end {
+            if line_end + 1u64 < header_end && raw[line_end] == 13u8 && raw[line_end + 1u64] == 10u8 {
+                break
+            }
+            if raw[line_end] == 10u8 || raw[line_end] == 13u8 {
+                fail .InvalidContentLength { detail: "bare CR/LF inside DAP header line" }
+            }
+            line_end += 1u64
+        }
+        // Locate ':'
+        let colon = pos
+        let has_colon = false
+        while colon < line_end {
+            if raw[colon] == 58u8 {
+                has_colon = true
+                break
+            }
+            colon += 1u64
+        }
+        if !has_colon {
+            fail .InvalidContentLength { detail: "header line missing ':' separator" }
+        }
+        let (ka, kb) = trim_ascii_slice(raw, pos, colon)
+        let (va, vb) = trim_ascii_slice(raw, colon + 1u64, line_end)
+        if header_key_eq_ci(raw[ka..kb], "content-length") {
+            let parsed = parse_strict_u64_slice(raw, va, vb) ?? {
+                fail .InvalidContentLength { detail: "Content-Length must be unsigned decimal integer" }
+            }
+            if has_len && content_len != parsed {
+                fail .ConflictingContentLength
+            }
+            content_len = parsed
+            has_len = true
+        }
+        if line_end < header_end {
+            pos = line_end + 2u64
+        } else {
+            pos = header_end
+        }
+    }
+
+    if !has_len {
+        fail .MissingContentLength
+    }
+    if content_len > MAX_BODY_BYTES {
+        fail .BodyTooLarge { declared: content_len }
+    }
+    let body_start = header_end + 4u64
+    let available = raw.len() - body_start
+    if available < content_len {
+        fail .TruncatedBody { expected: content_len, available }
+    }
+    let body_slice = raw[body_start..(body_start + content_len)]
+    let body_str = std.text.from_utf8_slice(body_slice) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    DapFrame {
+        body: body_str,
+        content_length: content_len,
+        consumed: (body_start + content_len) - offset,
+    }
+}
+
+/// Parses the first DAP 1.68 frame from `raw`.
+pub fn parse_dap_frame(raw: [u8]) -> DapFrame fails { DapError } {
+    parse_dap_frame_at(raw, 0u64)?
+}
+
+/// Parses a concatenated stream of DAP 1.68 frames.
+pub fn parse_dap_stream(raw: [u8]) -> Vec<DapFrame> fails { DapError } {
+    let out: Vec<DapFrame> = []
+    let off: u64 = 0u64
+    while off < raw.len() {
+        let fr = parse_dap_frame_at(raw, off)?
+        off += fr.consumed
+        out.push(move fr)
+    }
+    out
+}
+
+/// Encodes UTF-8 JSON body bytes into a DAP `Content-Length: N\r\n\r\n<body>` frame.
+pub fn encode_dap_frame_into(body: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+}
+
+pub fn encode_dap_frame(body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    encode_dap_frame_into(body, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_dap_frame_str(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    encode_dap_frame_into(body, mut out)
+    out.to_str() catch {
+        std.Malformed { .. } => "Content-Length: 0\r\n\r\n"
+    }
+}
+
+// ============================================================================
+// Typed Codecs & Lifecycle Guard
+// ============================================================================
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(44u8) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_byte(44u8) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma { out.push_byte(44u8) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_str(if val { "true" } else { "false" })
+}
+
+pub fn encode_initialize_request(seq: u64, client_id: str, adapter_id: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_byte(123u8)
+    push_json_kv_u64(mut b, "seq", seq, false)
+    push_json_kv_str(mut b, "type", "request", true)
+    push_json_kv_str(mut b, "command", "initialize", true)
+    b.push_str(",\"arguments\":{")
+    push_json_kv_str(mut b, "clientID", client_id, false)
+    push_json_kv_str(mut b, "adapterID", adapter_id, true)
+    push_json_kv_bool(mut b, "linesStartAt1", true, true)
+    push_json_kv_bool(mut b, "columnsStartAt1", true, true)
+    push_json_kv_bool(mut b, "supportsRunInTerminalRequest", true, true)
+    b.push_str("}}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn encode_dap_event(seq: u64, event_name: str, body_json: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(body_json.len() + 96u64)
+    b.push_byte(123u8)
+    push_json_kv_u64(mut b, "seq", seq, false)
+    push_json_kv_str(mut b, "type", "event", true)
+    push_json_kv_str(mut b, "event", event_name, true)
+    if !body_json.is_empty() {
+        b.push_str(",\"body\":")
+        b.push_str(body_json)
+    }
+    b.push_byte(125u8)
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn encode_dap_response(seq: u64, req_seq: u64, command: str, success: bool, body_json: str, message: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(body_json.len() + 128u64)
+    b.push_byte(123u8)
+    push_json_kv_u64(mut b, "seq", seq, false)
+    push_json_kv_str(mut b, "type", "response", true)
+    push_json_kv_u64(mut b, "request_seq", req_seq, true)
+    push_json_kv_bool(mut b, "success", success, true)
+    push_json_kv_str(mut b, "command", command, true)
+    if !success && !message.is_empty() {
+        push_json_kv_str(mut b, "message", message, true)
+    }
+    if !body_json.is_empty() {
+        b.push_str(",\"body\":")
+        b.push_str(body_json)
+    }
+    b.push_byte(125u8)
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn encode_run_in_terminal_request(seq: u64, cwd: str, args: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_byte(123u8)
+    push_json_kv_u64(mut b, "seq", seq, false)
+    push_json_kv_str(mut b, "type", "request", true)
+    push_json_kv_str(mut b, "command", "runInTerminal", true)
+    b.push_str(",\"arguments\":{\"kind\":\"integrated\",")
+    push_json_kv_str(mut b, "cwd", cwd, false)
+    b.push_str(",\"args\":[")
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        std.json.push_str(mut b, args[i])
+        i += 1u64
+    }
+    b.push_str("]}}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Checks whether a DAP command is a stepping/inspection command forbidden before
+/// `configurationDone` (`Stopped`/`Running`) or after `Terminated`.
+pub fn is_stepping_or_inspect_command(cmd: str) -> bool {
+    match cmd {
+        "threads" | "stackTrace" | "scopes" | "variables" | "continue" | "next" | "stepIn" | "evaluate" => true
+        _ => false
+    }
+}
+
+/// Checks whether a command is recognized by the typed DAP 1.68 codec.
+pub fn is_supported_command(cmd: str) -> bool {
+    match cmd {
+        "initialize" | "launch" | "attach" | "setBreakpoints" | "configurationDone" |
+        "threads" | "stackTrace" | "scopes" | "variables" | "continue" |
+        "next" | "stepIn" | "evaluate" | "runInTerminal" | "disconnect" => true
+        _ => false
+    }
+}
+
+/// Pure lifecycle transition validator. Guarantees no stepping before `Stopped`
+/// (post-`initialize` + `configurationDone`) and no command after `Terminated`.
+pub fn check_session_transition(state: DapSessionState, command: str) -> DapSessionState fails { DapError } {
+    if !is_supported_command(command) {
+        fail .UnsupportedCommand { command: command.clone() }
+    }
+    if state == .Terminated {
+        fail .SessionTerminated { command: command.clone() }
+    }
+    match command {
+        "initialize" => {
+            if state != .Created {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Initialized
+        }
+        "launch" | "attach" => {
+            if state != .Initialized {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Launched
+        }
+        "setBreakpoints" => {
+            if state == .Created {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            state
+        }
+        "configurationDone" => {
+            if state != .Initialized && state != .Launched {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Stopped
+        }
+        "threads" => {
+            if state != .Stopped && state != .Running {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            state
+        }
+        "stackTrace" | "scopes" | "variables" | "evaluate" | "next" | "stepIn" => {
+            if state != .Stopped {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Stopped
+        }
+        "continue" => {
+            if state != .Stopped {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Running
+        }
+        "runInTerminal" => {
+            if state != .Launched && state != .Stopped && state != .Running {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            state
+        }
+        "disconnect" => .Terminated
+        _ => fail .UnsupportedCommand { command: command.clone() }
+    }
+}
+
+priv fn validate_root_object(raw: [u8]) -> std.json.Cursor fails { DapError } {
+    let cur = std.json.Cursor.new(raw)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON" }
+    }
+    if k != .Object {
+        fail .InvalidMessage { detail: "DAP message must be a JSON object" }
+    }
+    let chk = std.json.Cursor.new(raw)
+    chk.skip_value() catch {
+        std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON object" }
+    }
+    if !chk.at_end() {
+        fail .BadJson { detail: "trailing tokens after DAP JSON object" }
+    }
+    cur
+}
+
+/// Decodes a DAP 1.68 message JSON payload (request, response, event, or reverse request).
+pub fn decode_dap_message(raw: [u8]) -> DapMessage fails { DapError } {
+    let cur = validate_root_object(raw)?
+    let seq = cur.opt_u64("seq") catch {
+        std.json.Bad { .. } => fail .InvalidMessage { detail: "seq must be unsigned integer" }
+    } ?? {
+        fail .InvalidMessage { detail: "missing required 'seq' field" }
+    }
+    let msg_type = cur.opt_str("type") catch {
+        std.json.Bad { .. } => fail .InvalidMessage { detail: "type must be string" }
+    } ?? {
+        fail .InvalidMessage { detail: "missing required 'type' field" }
+    }
+    let raw_body = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    match msg_type {
+        "request" => {
+            let cmd = cur.opt_str("command") catch {
+                std.json.Bad { .. } => fail .InvalidMessage { detail: "command must be string" }
+            } ?? {
+                fail .InvalidMessage { detail: "request missing 'command'" }
+            }
+            let kind: DapMessageKind = if cmd == "runInTerminal" { .ReverseRequest } else { .Request }
+            DapMessage { seq, kind, name: cmd, request_seq: seq, success: true, raw_body }
+        }
+        "response" => {
+            let cmd = cur.opt_str("command") catch {
+                std.json.Bad { .. } => fail .InvalidMessage { detail: "command must be string" }
+            } ?? {
+                fail .InvalidMessage { detail: "response missing 'command'" }
+            }
+            let req_seq = cur.u64_or("request_seq", 0u64) catch {
+                std.json.Bad { .. } => fail .InvalidMessage { detail: "request_seq must be u64" }
+            }
+            let success = cur.bool_or("success", false) catch {
+                std.json.Bad { .. } => fail .InvalidMessage { detail: "success must be bool" }
+            }
+            DapMessage { seq, kind: .Response, name: cmd, request_seq: req_seq, success, raw_body }
+        }
+        "event" => {
+            let ev = cur.opt_str("event") catch {
+                std.json.Bad { .. } => fail .InvalidMessage { detail: "event must be string" }
+            } ?? {
+                fail .InvalidMessage { detail: "event missing 'event' name" }
+            }
+            DapMessage { seq, kind: .Event, name: ev, request_seq: 0u64, success: true, raw_body }
+        }
+        _ => fail .InvalidMessage { detail: "unknown DAP message type: $msg_type" }
+    }
+}
+
+priv fn extract_breakpoint_lines(args_opt: Option<std.json.Cursor>) -> (str, Vec<u64>) {
+    let lines: Vec<u64> = []
+    let src_path = ""
+    if args_opt is .Some(args) {
+        if (args.opt_field("source") catch { std.json.Bad { .. } => .None }) is .Some(src) {
+            src_path = (src.opt_str("path") catch { std.json.Bad { .. } => .None }) ?? ""
+        }
+        if (args.opt_field("breakpoints") catch { std.json.Bad { .. } => .None }) is .Some(bps) {
+            let it = bps
+            let idx: u64 = 0u64
+            while idx < 128u64 {
+                let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(bp) = elem else { break }
+                if (bp.opt_u64("line") catch { std.json.Bad { .. } => .None }) is .Some(ln) {
+                    lines.push(ln)
+                }
+                idx += 1u64
+            }
+        }
+    }
+    (src_path, lines)
+}
+
+priv fn extract_terminal_args(args_opt: Option<std.json.Cursor>) -> (str, u64) {
+    let cwd = ""
+    let count: u64 = 0u64
+    if args_opt is .Some(args) {
+        cwd = (args.opt_str("cwd") catch { std.json.Bad { .. } => .None }) ?? ""
+        if (args.opt_field("args") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+            let it = arr
+            while count < 64u64 {
+                let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(_) = elem else { break }
+                count += 1u64
+            }
+        }
+    }
+    (cwd, count)
+}
+
+priv fn encode_breakpoints_body(bps: [DapBreakpoint]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"breakpoints\":[")
+    let i: u64 = 0u64
+    while i < bps.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(123u8)
+        push_json_kv_u64(mut b, "id", bps[i].id, false)
+        push_json_kv_bool(mut b, "verified", bps[i].verified, true)
+        push_json_kv_u64(mut b, "line", bps[i].line, true)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn encode_threads_body(threads: [DapThread]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"threads\":[")
+    let i: u64 = 0u64
+    while i < threads.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(123u8)
+        push_json_kv_u64(mut b, "id", threads[i].id, false)
+        push_json_kv_str(mut b, "name", threads[i].name, true)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn encode_stack_body(frames: [DapStackFrame]) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"stackFrames\":[")
+    let i: u64 = 0u64
+    while i < frames.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(123u8)
+        push_json_kv_u64(mut b, "id", frames[i].id, false)
+        push_json_kv_str(mut b, "name", frames[i].name, true)
+        b.push_str(",\"source\":{")
+        push_json_kv_str(mut b, "path", frames[i].source_path, false)
+        b.push_byte(125u8)
+        push_json_kv_u64(mut b, "line", frames[i].line, true)
+        push_json_kv_u64(mut b, "column", frames[i].column, true)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("],\"totalFrames\":")
+    b.push_u64(frames.len())
+    b.push_byte(125u8)
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn encode_scopes_body(scopes: [DapScope]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"scopes\":[")
+    let i: u64 = 0u64
+    while i < scopes.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(123u8)
+        push_json_kv_str(mut b, "name", scopes[i].name, false)
+        push_json_kv_u64(mut b, "variablesReference", scopes[i].variables_reference, true)
+        push_json_kv_bool(mut b, "expensive", scopes[i].expensive, true)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn encode_variables_body(vars: [DapVariable]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"variables\":[")
+    let i: u64 = 0u64
+    while i < vars.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(123u8)
+        push_json_kv_str(mut b, "name", vars[i].name, false)
+        push_json_kv_str(mut b, "value", vars[i].value, true)
+        push_json_kv_str(mut b, "type", vars[i].var_type, true)
+        push_json_kv_u64(mut b, "variablesReference", vars[i].variables_reference, true)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn make_error_result(
+    state_before: DapSessionState,
+    kind: str,
+    cmd: str,
+    req_seq: u64,
+    resp_seq: u64,
+    err: DapError,
+) -> DapDispatchResult {
+    let code = dap_error_code(err)
+    let detail = dap_error_detail(err)
+    let resp = if !cmd.is_empty() {
+        encode_dap_response(resp_seq, req_seq, cmd, false, "", detail)
+    } else {
+        ""
+    }
+    let framed = if !resp.is_empty() { encode_dap_frame_str(resp) } else { "" }
+    DapDispatchResult {
+        ok: false,
+        message_kind: kind.clone(),
+        command: cmd.clone(),
+        state_before,
+        state_after: state_before,
+        response_json: resp,
+        framed_response: framed,
+        error_code: code,
+        error_detail: detail,
+    }
+}
+
+/// Dispatches a DAP 1.68 message (raw JSON or `Content-Length`-framed bytes) through
+/// the lifecycle state guard and caller-provided compile-time capability effects.
+pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult needs { ProcessCap, BreakpointCap, MemoryReadCap, EvalCap } {
+    let state_before = session.state
+    let first_non_ws: u64 = 0u64
+    while first_non_ws < input.len() && (input[first_non_ws] == 32u8 || input[first_non_ws] == 10u8 || input[first_non_ws] == 13u8 || input[first_non_ws] == 9u8) {
+        first_non_ws += 1u64
+    }
+    let trimmed = input[first_non_ws..input.len()]
+    // Auto-detect Content-Length framing vs raw JSON object
+    let is_framed = trimmed.len() > 0u64 && trimmed[0u64] != 123u8
+    let json_str = if is_framed {
+        let fr = try { parse_dap_frame(trimmed)? } catch {
+            e => {
+                let s = session.next_seq
+                session.next_seq += 1u64
+                return make_error_result(state_before, "", "", 0u64, s, e)
+            }
+        }
+        fr.body
+    } else {
+        std.text.from_utf8_slice(trimmed) catch {
+            std.Malformed { .. } => {
+                let s = session.next_seq
+                session.next_seq += 1u64
+                return make_error_result(state_before, "", "", 0u64, s, .InvalidUtf8)
+            }
+        }
+    }
+    let msg = try { decode_dap_message(json_str)? } catch {
+        e => {
+            let s = session.next_seq
+            session.next_seq += 1u64
+            return make_error_result(state_before, "", "", 0u64, s, e)
+        }
+    }
+    let resp_seq = session.next_seq
+    session.next_seq += 1u64
+    if msg.kind == .Event || msg.kind == .Response {
+        return DapDispatchResult {
+            ok: true,
+            message_kind: message_kind_str(msg.kind),
+            command: msg.name,
+            state_before,
+            state_after: state_before,
+            response_json: "",
+            framed_response: "",
+            error_code: "",
+            error_detail: "",
+        }
+    }
+    let next_state = try { check_session_transition(session.state, msg.name)? } catch {
+        e => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, e)
+    }
+    let cur = std.json.Cursor.new(json_str)
+    let args_opt = cur.opt_field("arguments") catch { std.json.Bad { .. } => .None }
+
+    let body_json = ""
+    match msg.name {
+        "initialize" => {
+            if args_opt is .Some(a) {
+                session.client_id = (a.opt_str("clientID") catch { std.json.Bad { .. } => .None }) ?? ""
+                session.adapter_id = (a.opt_str("adapterID") catch { std.json.Bad { .. } => .None }) ?? "blood-dap"
+                session.supports_run_in_terminal = a.bool_or("supportsRunInTerminalRequest", true) catch { std.json.Bad { .. } => true }
+            }
+            body_json = "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsStepBack\":false,\"supportsTerminateRequest\":true,\"supportsConditionalBreakpoints\":false}"
+        }
+        "launch" => {
+            let prog = if args_opt is .Some(a) {
+                (a.opt_str("program") catch { std.json.Bad { .. } => .None }) ?? ""
+            } else { "" }
+            if !ProcessCap.launch_target(prog) {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "ProcessCap", command: msg.name.clone() })
+            }
+            session.active_program = prog
+            body_json = "{}"
+        }
+        "attach" => {
+            let pid = if args_opt is .Some(a) {
+                a.u64_or("processId", 0u64) catch { std.json.Bad { .. } => 0u64 }
+            } else { 0u64 }
+            if !ProcessCap.attach_target(pid) {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "ProcessCap", command: msg.name.clone() })
+            }
+            body_json = "{}"
+        }
+        "setBreakpoints" => {
+            let (src_path, lines) = extract_breakpoint_lines(args_opt)
+            let bps = BreakpointCap.set_breakpoints(src_path, lines.view_of())
+            if lines.len() > 0u64 && bps.len() == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "BreakpointCap", command: msg.name.clone() })
+            }
+            session.breakpoints_count = bps.len()
+            body_json = encode_breakpoints_body(bps.view_of())
+        }
+        "configurationDone" => {
+            body_json = "{}"
+        }
+        "threads" => {
+            let threads = MemoryReadCap.read_threads()
+            if threads.len() == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "MemoryReadCap", command: msg.name.clone() })
+            }
+            body_json = encode_threads_body(threads.view_of())
+        }
+        "stackTrace" => {
+            let tid = if args_opt is .Some(a) {
+                a.u64_or("threadId", 1u64) catch { std.json.Bad { .. } => 1u64 }
+            } else { 1u64 }
+            let frames = MemoryReadCap.read_stack(tid)
+            if frames.len() == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "MemoryReadCap", command: msg.name.clone() })
+            }
+            body_json = encode_stack_body(frames.view_of())
+        }
+        "scopes" => {
+            let fid = if args_opt is .Some(a) {
+                a.u64_or("frameId", 10u64) catch { std.json.Bad { .. } => 10u64 }
+            } else { 10u64 }
+            let scopes = MemoryReadCap.read_scopes(fid)
+            if scopes.len() == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "MemoryReadCap", command: msg.name.clone() })
+            }
+            body_json = encode_scopes_body(scopes.view_of())
+        }
+        "variables" => {
+            let vref = if args_opt is .Some(a) {
+                a.u64_or("variablesReference", 0u64) catch { std.json.Bad { .. } => 0u64 }
+            } else { 0u64 }
+            let vars = MemoryReadCap.read_variables(vref)
+            if vars.len() == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "MemoryReadCap", command: msg.name.clone() })
+            }
+            body_json = encode_variables_body(vars.view_of())
+        }
+        "continue" => {
+            body_json = "{\"allThreadsContinued\":true}"
+        }
+        "next" | "stepIn" => {
+            body_json = "{}"
+        }
+        "evaluate" => {
+            let expr = if args_opt is .Some(a) {
+                (a.opt_str("expression") catch { std.json.Bad { .. } => .None }) ?? ""
+            } else { "" }
+            let fid = if args_opt is .Some(a) {
+                a.u64_or("frameId", 0u64) catch { std.json.Bad { .. } => 0u64 }
+            } else { 0u64 }
+            let ctx = if args_opt is .Some(a) {
+                (a.opt_str("context") catch { std.json.Bad { .. } => .None }) ?? "watch"
+            } else { "watch" }
+            let eval_out = EvalCap.evaluate(expr, fid, ctx)
+            if eval_out.is_empty() {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "EvalCap", command: msg.name.clone() })
+            }
+            let eb = std.bytes.Bytes.with_capacity(eval_out.len() + 48u64)
+            eb.push_byte(123u8)
+            push_json_kv_str(mut eb, "result", eval_out, false)
+            push_json_kv_u64(mut eb, "variablesReference", 0u64, true)
+            eb.push_byte(125u8)
+            body_json = eb.to_str() catch { std.Malformed { .. } => "{}" }
+        }
+        "runInTerminal" => {
+            let (cwd, argc) = extract_terminal_args(args_opt)
+            let pid = ProcessCap.run_in_terminal(cwd, argc)
+            if pid == 0u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "ProcessCap", command: msg.name.clone() })
+            }
+            let tb = std.bytes.Bytes.with_capacity(48u64)
+            tb.push_byte(123u8)
+            push_json_kv_u64(mut tb, "processId", pid, false)
+            tb.push_byte(125u8)
+            body_json = tb.to_str() catch { std.Malformed { .. } => "{}" }
+        }
+        "disconnect" => {
+            let term = if args_opt is .Some(a) {
+                a.bool_or("terminateDebuggee", true) catch { std.json.Bad { .. } => true }
+            } else { true }
+            if !ProcessCap.disconnect_target(term) {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "ProcessCap", command: msg.name.clone() })
+            }
+            body_json = "{}"
+        }
+        _ => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .UnsupportedCommand { command: msg.name.clone() })
+    }
+
+    session.state = next_state
+    let resp_json = encode_dap_response(resp_seq, msg.seq, msg.name, true, body_json, "")
+    let framed = encode_dap_frame_str(resp_json)
+    DapDispatchResult {
+        ok: true,
+        message_kind: message_kind_str(msg.kind),
+        command: msg.name,
+        state_before,
+        state_after: next_state,
+        response_json: resp_json,
+        framed_response: framed,
+        error_code: "",
+        error_detail: "",
+    }
+}
+
+priv fn write_result_json(res: DapDispatchResult, mut out: std.bytes.Bytes) {
+    out.push_byte(123u8)
+    push_json_kv_str(mut out, "protocol", "dap-1.68", false)
+    push_json_kv_bool(mut out, "ok", res.ok, true)
+    push_json_kv_str(mut out, "messageKind", res.message_kind, true)
+    push_json_kv_str(mut out, "command", res.command, true)
+    push_json_kv_str(mut out, "sessionStateBefore", session_state_str(res.state_before), true)
+    push_json_kv_str(mut out, "sessionStateAfter", session_state_str(res.state_after), true)
+    if !res.response_json.is_empty() {
+        out.push_str(",\"response\":")
+        out.push_str(res.response_json)
+    } else {
+        out.push_str(",\"response\":null")
+    }
+    push_json_kv_str(mut out, "framedResponse", res.framed_response, true)
+    if res.error_code.is_empty() {
+        out.push_str(",\"error\":null")
+    } else {
+        out.push_str(",\"error\":{")
+        push_json_kv_str(mut out, "code", res.error_code, false)
+        push_json_kv_str(mut out, "detail", res.error_detail, true)
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+/// JSON/WASM/CLI entrypoint accepting either:
+/// - raw DAP `Content-Length` frame bytes
+/// - raw DAP JSON message object
+/// - wrapper object `{"sessionState":"stopped","allowEval":true,"frame":"..."}`
+pub fn dap_dispatch_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let init_state: DapSessionState = .Created
+    let allow_eval = true
+    let payload_str = ""
+    let use_wrapper = false
+
+    let first_ws: u64 = 0u64
+    while first_ws < input.len() && (input[first_ws] == 32u8 || input[first_ws] == 10u8 || input[first_ws] == 13u8 || input[first_ws] == 9u8) {
+        first_ws += 1u64
+    }
+    if first_ws < input.len() && input[first_ws] == 123u8 {
+        let cur_opt: Option<std.json.Cursor> = try { Option.Some(validate_root_object(input)?) } catch {
+            DapError.MissingHeaderEnd | DapError.HeaderTooLarge { .. } | DapError.MissingContentLength |
+            DapError.InvalidContentLength { .. } | DapError.ConflictingContentLength | DapError.BodyTooLarge { .. } |
+            DapError.TruncatedBody { .. } | DapError.InvalidUtf8 | DapError.BadJson { .. } |
+            DapError.InvalidMessage { .. } | DapError.UnsupportedCommand { .. } | DapError.SessionNotReady { .. } |
+            DapError.SessionTerminated { .. } | DapError.CapabilityDenied { .. } => Option.None
+        }
+        if cur_opt is .Some(cur) {
+            if (cur.opt_str("frame") catch { std.json.Bad { .. } => .None }) is .Some(fr) {
+                use_wrapper = true
+                payload_str = fr
+                let st_res = try cur.opt_str("sessionState")
+                match st_res {
+                    .Ok(.Some(st)) => {
+                        let .Some(parsed_st) = parse_session_state_opt(st) else {
+                            write_result_json(
+                                make_error_result(.Created, "", "", 0u64, 1u64, .InvalidMessage { detail: "unknown wrapper sessionState: '$st'" }),
+                                mut out,
+                            )
+                            return
+                        }
+                        init_state = parsed_st
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        write_result_json(
+                            make_error_result(.Created, "", "", 0u64, 1u64, .InvalidMessage { detail: "wrapper sessionState must be a string" }),
+                            mut out,
+                        )
+                        return
+                    }
+                }
+                let ae_res = try cur.opt_field("allowEval")
+                match ae_res {
+                    .Ok(.Some(aec)) => {
+                        let ae_val = try aec.as_bool()
+                        match ae_val {
+                            .Ok(b) => { allow_eval = b }
+                            .Err(_) => {
+                                write_result_json(
+                                    make_error_result(init_state, "", "", 0u64, 1u64, .InvalidMessage { detail: "wrapper allowEval must be a boolean" }),
+                                    mut out,
+                                )
+                                return
+                            }
+                        }
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        write_result_json(
+                            make_error_result(init_state, "", "", 0u64, 1u64, .InvalidMessage { detail: "invalid wrapper allowEval field" }),
+                            mut out,
+                        )
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    let sess = new_session()
+    sess.state = init_state
+    let raw_bytes: Vec<u8> = if use_wrapper { std.bytes.of_str(payload_str) } else { input.to_vec() }
+    let res = if allow_eval {
+        provide { MockProcessCap, MockBreakpointCap, MockMemoryReadCap, MockEvalCap } {
+            dispatch_dap(mut sess, raw_bytes.view_of())
+        }
+    } else {
+        provide { MockProcessCap, MockBreakpointCap, MockMemoryReadCap, DeniedEvalCap } {
+            dispatch_dap(mut sess, raw_bytes.view_of())
+        }
+    }
+    write_result_json(res, mut out)
+}
+
+pub fn dap_dispatch_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    dap_dispatch_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

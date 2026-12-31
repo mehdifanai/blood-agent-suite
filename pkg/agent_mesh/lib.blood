@@ -1,0 +1,524 @@
+namespace blood_agent_mesh
+
+// Cross-protocol AI Agent Mesh Translator & Loop Guard bridging
+// `ACP <-> A2A <-> AG-UI <-> DAP` envelopes with deterministic hop-limit,
+// cycle detection, token/cost budget caps, and `blood_ucan` capability
+// attenuation enforcement. Zero host capabilities (`caps: []`), zero FFI.
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_HOPS: u64 = 8u64
+pub const HARD_MAX_HOPS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum MeshProtocol {
+    Acp,
+    A2a,
+    Agui,
+    Dap,
+}
+
+pub fn protocol_str(p: MeshProtocol) -> str {
+    match p {
+        .Acp => "acp"
+        .A2a => "a2a"
+        .Agui => "ag-ui"
+        .Dap => "dap"
+    }
+}
+
+pub fn parse_protocol(s: str) -> Option<MeshProtocol> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "acp" => .Some(.Acp)
+        "a2a" => .Some(.A2a)
+        "agui" | "ag-ui" => .Some(.Agui)
+        "dap" => .Some(.Dap)
+        _ => .None
+    }
+}
+
+@derive(Show, Eq)
+pub struct MeshEnvelope {
+    pub source_protocol: MeshProtocol,
+    pub target_protocol: MeshProtocol,
+    pub message_id: str,
+    pub trace_id: str,
+    pub kind: str,
+    pub text: str,
+    pub tool_name: str,
+    pub hops: u64,
+    pub max_hops: u64,
+    pub budget_remaining: u64,
+    pub cost: u64,
+    pub current_node: str,
+    pub visited: Vec<str>,
+    pub granted_cap: str,
+    pub required_cap: str,
+}
+
+@derive(Show, Eq)
+pub enum MeshError {
+    UnsupportedProtocol { name: str },
+    BadPayload { detail: str },
+    HopLimitExceeded { hops: u64, max_hops: u64 },
+    CycleDetected { node: str },
+    BudgetExhausted { remaining: u64, cost: u64 },
+    CapabilityEscalation { granted: str, required: str },
+}
+
+pub fn mesh_error_code(e: MeshError) -> str {
+    match e {
+        .UnsupportedProtocol { .. } => "unsupported_protocol"
+        .BadPayload { .. } => "bad_payload"
+        .HopLimitExceeded { .. } => "hop_limit_exceeded"
+        .CycleDetected { .. } => "cycle_detected"
+        .BudgetExhausted { .. } => "budget_exhausted"
+        .CapabilityEscalation { .. } => "capability_escalation"
+    }
+}
+
+pub fn mesh_error_detail(e: MeshError) -> str {
+    match e {
+        .UnsupportedProtocol { name } => "unsupported protocol: '$name'"
+        .BadPayload { detail } => detail.clone()
+        .HopLimitExceeded { hops, max_hops } => "hop count $hops reached max_hops $max_hops"
+        .CycleDetected { node } => "routing cycle detected at node '$node'"
+        .BudgetExhausted { remaining, cost } => "cost $cost exceeds remaining budget $remaining"
+        .CapabilityEscalation { granted, required } => "granted cap '$granted' does not permit '$required'"
+    }
+}
+
+@derive(Show, Eq)
+pub struct RouteResult {
+    pub source_protocol: MeshProtocol,
+    pub target_protocol: MeshProtocol,
+    pub trace_id: str,
+    pub message_id: str,
+    pub kind: str,
+    pub hops_after: u64,
+    pub budget_after: u64,
+    pub visited_after: Vec<str>,
+    pub translated_payload: str,
+}
+
+priv fn str_in(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extracts canonical intent (`kind`, `message_id`, `text`, `tool_name`) from an
+/// incoming `ACP`, `A2A`, `AG-UI`, or `DAP` JSON/framed payload.
+pub fn extract_canonical_fields(proto: MeshProtocol, raw: [u8]) -> (str, str, str, str) fails { MeshError } {
+    match proto {
+        .Dap => {
+            let ws: u64 = 0u64
+            while ws < raw.len() && (raw[ws] == 32u8 || raw[ws] == 10u8 || raw[ws] == 13u8 || raw[ws] == 9u8) {
+                ws += 1u64
+            }
+            let trimmed_raw = raw[ws..raw.len()]
+            let body = if trimmed_raw.len() > 0u64 && trimmed_raw[0u64] != 123u8 {
+                let fr = blood_dap.parse_dap_frame(trimmed_raw) catch {
+                    e => fail .BadPayload { detail: blood_dap.dap_error_detail(e) }
+                }
+                fr.body
+            } else {
+                std.text.from_utf8_slice(trimmed_raw) catch { _ => fail .BadPayload { detail: "invalid UTF-8 DAP payload" } }
+            }
+            let msg = blood_dap.decode_dap_message(body) catch {
+                e => fail .BadPayload { detail: blood_dap.dap_error_detail(e) }
+            }
+            let id_s = "${msg.seq}"
+            let txt = msg.name.clone()
+            let cur = std.json.Cursor.new(body)
+            if (cur.opt_field("arguments") catch { std.json.Bad { .. } => .None }) is .Some(args) {
+                if (args.opt_str("expression") catch { std.json.Bad { .. } => .None }) is .Some(ex) {
+                    txt = ex
+                }
+            }
+            ("debug_cmd", id_s, txt, msg.name)
+        }
+        .Acp => {
+            let cur = std.json.Cursor.new(raw)
+            let method = (cur.opt_str("method") catch { std.json.Bad { .. } => fail .BadPayload { detail: "bad ACP JSON" } }) ?? "session/prompt"
+            let id_s = if (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) is .Some(n) {
+                "$n"
+            } else {
+                (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? "acp-1"
+            }
+            let txt = ""
+            if (cur.opt_field("params") catch { std.json.Bad { .. } => .None }) is .Some(p) {
+                if (p.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(ts) {
+                    txt = ts
+                } else if (p.opt_field("prompt") catch { std.json.Bad { .. } => .None }) is .Some(pa) {
+                    let it = pa
+                    if (it.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(b0) {
+                        txt = (b0.opt_str("text") catch { std.json.Bad { .. } => .None }) ?? ""
+                    }
+                }
+            }
+            ("message", id_s, txt, method)
+        }
+        .A2a => {
+            let cur = std.json.Cursor.new(raw)
+            let method = (cur.opt_str("method") catch { std.json.Bad { .. } => fail .BadPayload { detail: "bad A2A JSON" } }) ?? "message/send"
+            let id_s = if (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) is .Some(n) {
+                "$n"
+            } else {
+                (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? "a2a-1"
+            }
+            let txt = ""
+            if (cur.opt_field("params") catch { std.json.Bad { .. } => .None }) is .Some(p) {
+                if (p.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(m) {
+                    if (m.opt_field("parts") catch { std.json.Bad { .. } => .None }) is .Some(pts) {
+                        let it = pts
+                        if (it.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(p0) {
+                            txt = (p0.opt_str("text") catch { std.json.Bad { .. } => .None }) ?? ""
+                        }
+                    }
+                } else if (p.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(ts) {
+                    txt = ts
+                }
+            }
+            ("message", id_s, txt, method)
+        }
+        .Agui => {
+            let raw_str = std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail .BadPayload { detail: "invalid UTF-8 AG-UI payload" }
+            }
+            let trimmed_str = raw_str.trim()
+            let src = if trimmed_str.starts_with("{") {
+                let chk = std.json.Cursor.new(trimmed_str)
+                let single_obj = (try chk.skip_value()) is .Ok(_) && chk.at_end()
+                if single_obj {
+                    trimmed_str
+                } else {
+                    let ev_list = blood_agui.parse_agui_events_text(raw_str)
+                    if ev_list.len() > 0u64 { ev_list[0u64].clone() } else { raw_str }
+                }
+            } else {
+                let ev_list = blood_agui.parse_agui_events_text(raw_str)
+                if ev_list.len() > 0u64 { ev_list[0u64].clone() } else { raw_str }
+            }
+            let cur = std.json.Cursor.new(src)
+            let ev_type = (cur.opt_str("type") catch { std.json.Bad { .. } => fail .BadPayload { detail: "bad AG-UI JSON" } }) ?? "TEXT_MESSAGE_CONTENT"
+            let id_s = (cur.opt_str("messageId") catch { std.json.Bad { .. } => .None }) ?? ((cur.opt_str("toolCallId") catch { std.json.Bad { .. } => .None }) ?? "agui-1")
+            let txt = (cur.opt_str("delta") catch { std.json.Bad { .. } => .None }) ?? ((cur.opt_str("args") catch { std.json.Bad { .. } => .None }) ?? "")
+            let tool = (cur.opt_str("toolCallName") catch { std.json.Bad { .. } => .None }) ?? ev_type
+            let kind = if ev_type.starts_with("TOOL_CALL") { "tool_call" } else { "message" }
+            (kind, id_s, txt, tool)
+        }
+    }
+}
+
+priv fn render_target(env: MeshEnvelope, hops: u64, budget: u64) -> str {
+    let target = env.target_protocol
+    let msg_id = env.message_id
+    let trace_id = env.trace_id
+    let kind = env.kind
+    let text = env.text
+    let tool_name = env.tool_name
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    match target {
+        .Acp => {
+            b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            std.json.push_str(mut b, msg_id)
+            b.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+            std.json.push_str(mut b, trace_id)
+            b.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut b, text)
+            b.push_str("}],\"_meta\":{\"hops\":")
+            b.push_u64(hops)
+            b.push_str(",\"budgetRemaining\":")
+            b.push_u64(budget)
+            b.push_str("}}}")
+        }
+        .A2a => {
+            b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            std.json.push_str(mut b, msg_id)
+            b.push_str(",\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":")
+            std.json.push_str(mut b, text)
+            b.push_str("}],\"messageId\":")
+            std.json.push_str(mut b, msg_id)
+            b.push_str(",\"contextId\":")
+            std.json.push_str(mut b, trace_id)
+            b.push_str("},\"metadata\":{\"hops\":")
+            b.push_u64(hops)
+            b.push_str(",\"budgetRemaining\":")
+            b.push_u64(budget)
+            b.push_str("}}}")
+        }
+        .Agui => {
+            if kind == "tool_call" {
+                b.push_str("{\"type\":\"TOOL_CALL_START\",\"toolCallId\":")
+                std.json.push_str(mut b, msg_id)
+                b.push_str(",\"toolCallName\":")
+                std.json.push_str(mut b, tool_name)
+                b.push_str(",\"args\":")
+                std.json.push_str(mut b, text)
+                b.push_str(",\"traceId\":")
+                std.json.push_str(mut b, trace_id)
+                b.push_byte(125u8)
+            } else {
+                b.push_str("{\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":")
+                std.json.push_str(mut b, msg_id)
+                b.push_str(",\"delta\":")
+                std.json.push_str(mut b, text)
+                b.push_str(",\"traceId\":")
+                std.json.push_str(mut b, trace_id)
+                b.push_byte(125u8)
+            }
+        }
+        .Dap => {
+            let inner = std.bytes.Bytes.with_capacity(128u64)
+            inner.push_str("{\"seq\":")
+            inner.push_u64(hops)
+            inner.push_str(",\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":")
+            std.json.push_str(mut inner, text)
+            inner.push_str(",\"context\":\"repl\"}}")
+            let inner_str = inner.to_str() catch {
+                std.Malformed { .. } => "{\"seq\":0,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"\",\"context\":\"repl\"}}"
+            }
+            return blood_dap.encode_dap_frame_str(inner_str)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => "{\"protocol\":\"agent-mesh\",\"error\":\"utf8_encode_failed\"}"
+    }
+}
+
+/// Pure deterministic route guard & protocol translator.
+pub fn route_envelope(env: MeshEnvelope) -> RouteResult fails { MeshError } {
+    let max_hops = if env.max_hops == 0u64 {
+        DEFAULT_MAX_HOPS
+    } else if env.max_hops > HARD_MAX_HOPS {
+        HARD_MAX_HOPS
+    } else {
+        env.max_hops
+    }
+    if env.hops >= max_hops {
+        fail .HopLimitExceeded { hops: env.hops, max_hops }
+    }
+    if !env.current_node.is_empty() && str_in(env.visited.view_of(), env.current_node) {
+        fail .CycleDetected { node: env.current_node.clone() }
+    }
+    if env.cost > env.budget_remaining {
+        fail .BudgetExhausted { remaining: env.budget_remaining, cost: env.cost }
+    }
+    if !env.required_cap.is_empty() {
+        if env.granted_cap.is_empty() {
+            fail .CapabilityEscalation { granted: "<none>", required: env.required_cap.clone() }
+        }
+        let g = blood_ucan.parse_cap(env.granted_cap) catch {
+            _ => fail .CapabilityEscalation { granted: env.granted_cap.clone(), required: env.required_cap.clone() }
+        }
+        let r = blood_ucan.parse_cap(env.required_cap) catch {
+            _ => fail .CapabilityEscalation { granted: env.granted_cap.clone(), required: env.required_cap.clone() }
+        }
+        if !blood_ucan.attenuates_cap(g, r) {
+            fail .CapabilityEscalation { granted: env.granted_cap.clone(), required: env.required_cap.clone() }
+        }
+    }
+    let next_visited: Vec<str> = []
+    let i: u64 = 0u64
+    while i < env.visited.len() {
+        next_visited.push(env.visited[i].clone())
+        i += 1u64
+    }
+    if !env.current_node.is_empty() {
+        next_visited.push(env.current_node.clone())
+    }
+    let hops_after = env.hops + 1u64
+    let budget_after = env.budget_remaining - env.cost
+    let translated = render_target(env, hops_after, budget_after)
+    RouteResult {
+        source_protocol: env.source_protocol,
+        target_protocol: env.target_protocol,
+        trace_id: env.trace_id.clone(),
+        message_id: env.message_id.clone(),
+        kind: env.kind.clone(),
+        hops_after,
+        budget_after,
+        visited_after: next_visited,
+        translated_payload: translated,
+    }
+}
+
+/// JSON entrypoint accepting:
+/// `{"from":"acp","to":"a2a","traceId":"tr-1","hops":0,"maxHops":6,"budget":100,"cost":5,"currentNode":"gw-1","visited":["edge-0"],"grantedCap":"fs:read:/repo/**","requiredCap":"fs:read:/repo/src/lib.blood","payload":{...}}`.
+pub fn agent_mesh_route_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let cur = std.json.Cursor.new(input)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"malformed JSON\"}}")
+            return
+        }
+    }
+    if k != .Object {
+        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"expected JSON object\"}}")
+        return
+    }
+    let chk = std.json.Cursor.new(input)
+    chk.skip_value() catch {
+        std.json.Bad { .. } => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"malformed JSON object\"}}")
+            return
+        }
+    }
+    if !chk.at_end() {
+        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"trailing bytes\"}}")
+        return
+    }
+
+    let from_s = (cur.opt_str("from") catch { std.json.Bad { .. } => .None }) ?? ""
+    let to_s = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }) ?? ""
+    let .Some(src_p) = parse_protocol(from_s) else {
+        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"unsupported_protocol\",\"detail\":\"invalid source protocol\"}}")
+        return
+    }
+    let .Some(dst_p) = parse_protocol(to_s) else {
+        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"unsupported_protocol\",\"detail\":\"invalid target protocol\"}}")
+        return
+    }
+    let payload_bytes: Vec<u8> = if (cur.opt_field("payload") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+        let pk = pc.kind() catch { std.json.Bad { .. } => .Null }
+        if pk == .Str {
+            let ps = pc.as_str() catch {
+                std.json.Bad { .. } => {
+                    out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"invalid payload string\"}}")
+                    return
+                }
+            }
+            std.bytes.of_str(ps)
+        } else {
+            let pr = pc.raw() catch {
+                std.json.Bad { .. } => {
+                    out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"invalid payload bytes\"}}")
+                    return
+                }
+            }
+            pr.to_vec()
+        }
+    } else {
+        std.bytes.of_str("{}")
+    }
+    let (kind, msg_id, txt, tool_name) = try { extract_canonical_fields(src_p, payload_bytes.view_of())? } catch {
+        e => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":")
+            std.json.push_str(mut out, mesh_error_code(e))
+            out.push_str(",\"detail\":")
+            std.json.push_str(mut out, mesh_error_detail(e))
+            out.push_str("}}")
+            return
+        }
+    }
+    let trace_id = (cur.opt_str("traceId") catch { std.json.Bad { .. } => .None }) ?? "trace-1"
+    let hops: u64 = match (try cur.opt_u64("hops")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => 0u64
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"hops must be unsigned integer\"}}")
+            return
+        }
+    }
+    let max_hops: u64 = match (try cur.opt_u64("maxHops")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => DEFAULT_MAX_HOPS
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"maxHops must be unsigned integer\"}}")
+            return
+        }
+    }
+    let budget: u64 = match (try cur.opt_u64("budget")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => 100u64
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"budget must be unsigned integer\"}}")
+            return
+        }
+    }
+    let cost: u64 = match (try cur.opt_u64("cost")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => 1u64
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"cost must be unsigned integer\"}}")
+            return
+        }
+    }
+    let current_node = (cur.opt_str("currentNode") catch { std.json.Bad { .. } => .None }) ?? ""
+    let granted_cap = (cur.opt_str("grantedCap") catch { std.json.Bad { .. } => .None }) ?? ""
+    let required_cap = (cur.opt_str("requiredCap") catch { std.json.Bad { .. } => .None }) ?? ""
+    let visited: Vec<str> = []
+    if (cur.opt_field("visited") catch { std.json.Bad { .. } => .None }) is .Some(varr) {
+        let it = varr
+        let vi: u64 = 0u64
+        while vi < 64u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = el else { break }
+            if (try ec.as_str()) is .Ok(vs) {
+                visited.push(vs)
+            }
+            vi += 1u64
+        }
+    }
+
+    let env = MeshEnvelope {
+        source_protocol: src_p,
+        target_protocol: dst_p,
+        message_id: msg_id,
+        trace_id,
+        kind,
+        text: txt,
+        tool_name,
+        hops,
+        max_hops,
+        budget_remaining: budget,
+        cost,
+        current_node,
+        visited,
+        granted_cap,
+        required_cap,
+    }
+    let res = try route_envelope(env)
+    match res {
+        .Ok(rr) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":true,\"from\":")
+            std.json.push_str(mut out, protocol_str(rr.source_protocol))
+            out.push_str(",\"to\":")
+            std.json.push_str(mut out, protocol_str(rr.target_protocol))
+            out.push_str(",\"traceId\":")
+            std.json.push_str(mut out, rr.trace_id)
+            out.push_str(",\"hopsAfter\":")
+            out.push_u64(rr.hops_after)
+            out.push_str(",\"budgetAfter\":")
+            out.push_u64(rr.budget_after)
+            out.push_str(",\"visited\":[")
+            let i: u64 = 0u64
+            while i < rr.visited_after.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                std.json.push_str(mut out, rr.visited_after[i])
+                i += 1u64
+            }
+            out.push_str("],\"translatedPayload\":")
+            std.json.push_str(mut out, rr.translated_payload)
+            out.push_str(",\"error\":null}")
+        }
+        .Err(e) => {
+            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":")
+            std.json.push_str(mut out, mesh_error_code(e))
+            out.push_str(",\"detail\":")
+            std.json.push_str(mut out, mesh_error_detail(e))
+            out.push_str("}}")
+        }
+    }
+}
+
+pub fn agent_mesh_route_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    agent_mesh_route_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

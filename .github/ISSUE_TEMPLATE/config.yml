@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and Ideas
+    url: https://github.com/mehdifanai/blood-agent-suite/discussions
+    about: Ask usage questions, share benchmarks, or discuss multi-package protocol ideas.
+  - name: Security Vulnerability
+    url: https://github.com/mehdifanai/blood-agent-suite/blob/main/SECURITY.md
+    about: Report parser, attenuation, policy, or WASM vulnerabilities privately via SECURITY.md.

@@ -1,0 +1,66 @@
+namespace blood_agent_suite_wasm
+
+// Zero-import freestanding WASM C-ABI bridge exposing all 6 pure-Blood
+// `caps: []` packages.
+//
+// ABI contract (matching `blood-fhir` and `blood-acp`):
+// - Returns `n >= 0` when `n` UTF-8 JSON bytes were written into `out`.
+// - Returns `-(n.to_i32())` when `out` is too small (caller frees, reallocates
+//   at least `n` bytes, and retries).
+// - Returns `-2147483647` only if output length exceeds `2^31 - 1` bytes.
+
+priv fn copy_buf_or_size(out_buf: std.bytes.Bytes, mut out: [u8]) -> i32 {
+    let n = out_buf.len()
+    if n > 2147483647u64 {
+        return -2147483647i32
+    }
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+@export("dap_dispatch")
+pub fn dap_dispatch(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_dap.dap_dispatch_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}
+
+@export("agui_reduce")
+pub fn agui_reduce(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_agui.agui_reduce_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}
+
+@export("ucan_verify_chain")
+pub fn ucan_verify_chain(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(384u64)
+    blood_ucan.ucan_verify_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}
+
+@export("statechart_check")
+pub fn statechart_check(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_statechart.statechart_check_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}
+
+@export("intoto_verify")
+pub fn intoto_verify(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_intoto.intoto_verify_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}
+
+@export("agent_mesh_route")
+pub fn agent_mesh_route(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_agent_mesh.agent_mesh_route_bytes_into(input, mut out_buf)
+    copy_buf_or_size(out_buf, mut out)
+}

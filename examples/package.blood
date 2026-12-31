@@ -1,0 +1,14 @@
+Package {
+    name: "agent_suite_cli"
+    version: "0.1.0"
+    entry: "agent_suite_cli.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "blood_dap", source: .Path { path: "../pkg/dap" }, caps: [] }
+        Dep { name: "blood_agui", source: .Path { path: "../pkg/agui" }, caps: [] }
+        Dep { name: "blood_ucan", source: .Path { path: "../pkg/ucan" }, caps: [] }
+        Dep { name: "blood_statechart", source: .Path { path: "../pkg/statechart" }, caps: [] }
+        Dep { name: "blood_intoto", source: .Path { path: "../pkg/intoto" }, caps: [] }
+        Dep { name: "blood_agent_mesh", source: .Path { path: "../pkg/agent_mesh" }, caps: [] }
+    ]
+}

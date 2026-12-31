@@ -1,0 +1,190 @@
+namespace blood_dap
+
+test "dap_frame_roundtrip_and_utf8_byte_length" {
+    let body = "{\"seq\":1,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"héllo 🚀\"}}"
+    let framed = encode_dap_frame(body)
+    let parsed = parse_dap_frame(framed.view_of()) catch {
+        e => {
+            assert false
+            DapFrame { body: "", content_length: 0u64, consumed: 0u64 }
+        }
+    }
+    assert parsed.body == body
+    assert parsed.content_length == std.bytes.of_str(body).len()
+    assert parsed.consumed == framed.len()
+}
+
+test "dap_stream_multiple_frames" {
+    let b1 = encode_initialize_request(1u64, "vscode", "blood-dap")
+    let b2 = "{\"seq\":2,\"type\":\"request\",\"command\":\"configurationDone\"}"
+    let buf = std.bytes.Bytes.new()
+    encode_dap_frame_into(b1, mut buf)
+    encode_dap_frame_into(b2, mut buf)
+    let frames = parse_dap_stream(buf.view_of()) catch {
+        e => {
+            assert dap_error_code(e) == ""
+            []
+        }
+    }
+    assert frames.len() == 2u64
+    assert frames[0u64].body == b1
+    assert frames[1u64].body == b2
+}
+
+test "dap_rejects_malformed_and_truncated_frames" {
+    let missing_hdr = try parse_dap_frame("Content-Length: 2\r\n{}")
+    assert missing_hdr.is_err()
+
+    let missing_len = try parse_dap_frame("Content-Type: application/json\r\n\r\n{}")
+    assert missing_len.is_err()
+
+    let trunc = try parse_dap_frame("Content-Length: 100\r\n\r\n{}")
+    assert trunc.is_err()
+
+    let conflict = try parse_dap_frame("Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}")
+    assert conflict.is_err()
+
+    let bad_num = try parse_dap_frame("Content-Length: -5\r\n\r\n{}")
+    assert bad_num.is_err()
+}
+
+test "dap_full_session_lifecycle_and_effects" {
+    let sess = new_session()
+    provide { MockProcessCap, MockBreakpointCap, MockMemoryReadCap, MockEvalCap } {
+        let r1 = dispatch_dap(mut sess, encode_initialize_request(1u64, "zed", "blood-dap"))
+        assert r1.ok && sess.state == .Initialized
+
+        let r2 = dispatch_dap(mut sess, "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"app.blood\"}}")
+        assert r2.ok && sess.state == .Launched
+
+        let r3 = dispatch_dap(mut sess, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"src/main.blood\"},\"breakpoints\":[{\"line\":10},{\"line\":42}]}}")
+        assert r3.ok && r3.response_json.contains("\"verified\":true")
+
+        let r4 = dispatch_dap(mut sess, "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}")
+        assert r4.ok && sess.state == .Stopped
+
+        let r5 = dispatch_dap(mut sess, "{\"seq\":5,\"type\":\"request\",\"command\":\"threads\"}")
+        assert r5.ok && r5.response_json.contains("\"name\":\"main\"")
+
+        let r6 = dispatch_dap(mut sess, "{\"seq\":6,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}")
+        assert r6.ok && r6.response_json.contains("step_loop")
+
+        let r7 = dispatch_dap(mut sess, "{\"seq\":7,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":10}}")
+        assert r7.ok && r7.response_json.contains("Locals")
+
+        let r8 = dispatch_dap(mut sess, "{\"seq\":8,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":101}}")
+        assert r8.ok && r8.response_json.contains("count")
+
+        let r9 = dispatch_dap(mut sess, "{\"seq\":9,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"count + 1\",\"frameId\":10}}")
+        assert r9.ok && r9.response_json.contains("\"result\":\"8\"")
+
+        let r10 = dispatch_dap(mut sess, encode_run_in_terminal_request(10u64, "/repo", ["blood", "test"]))
+        assert r10.ok && r10.response_json.contains("4242")
+
+        let r11 = dispatch_dap(mut sess, "{\"seq\":11,\"type\":\"request\",\"command\":\"next\"}")
+        assert r11.ok && sess.state == .Stopped
+
+        let r12 = dispatch_dap(mut sess, "{\"seq\":12,\"type\":\"request\",\"command\":\"stepIn\"}")
+        assert r12.ok && sess.state == .Stopped
+
+        let r13 = dispatch_dap(mut sess, "{\"seq\":13,\"type\":\"request\",\"command\":\"continue\"}")
+        assert r13.ok && sess.state == .Running
+
+        let r14 = dispatch_dap(mut sess, "{\"seq\":14,\"type\":\"request\",\"command\":\"disconnect\"}")
+        assert r14.ok && sess.state == .Terminated
+    }
+}
+
+test "dap_denied_capabilities_fail_closed" {
+    let sess = new_session()
+    sess.state = .Stopped
+    provide { DeniedProcessCap, DeniedBreakpointCap, DeniedMemoryReadCap, DeniedEvalCap } {
+        let r = dispatch_dap(mut sess, "{\"seq\":1,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"secret\"}}")
+        assert !r.ok
+        assert r.error_code == "capability_denied"
+        let r2 = dispatch_dap(mut sess, "{\"seq\":2,\"type\":\"request\",\"command\":\"threads\"}")
+        assert !r2.ok
+        assert r2.error_code == "capability_denied"
+    }
+}
+
+test "verify_property_dap_no_stepping_before_init_or_after_terminated" {
+    let cmds: Vec<str> = [
+        "threads", "stackTrace", "scopes", "variables",
+        "continue", "next", "stepIn", "evaluate",
+    ]
+    verify.property(.{ seed: 202611u64, trials: 150u64, name: "dap_lifecycle_safety" }) { mut t =>
+        let idx = t.pick(cmds.len())
+        let cmd = cmds[idx]
+        let pre_init = try check_session_transition(.Created, cmd)
+        let after_init_not_done = try check_session_transition(.Initialized, cmd)
+        let launched_not_done = try check_session_transition(.Launched, cmd)
+        let after_term = try check_session_transition(.Terminated, cmd)
+        pre_init.is_err() && after_init_not_done.is_err() && launched_not_done.is_err() && after_term.is_err()
+    }
+}
+
+test "verify_property_dap_frame_roundtrip_arbitrary_utf8" {
+    verify.property(.{ seed: 202612u64, trials: 120u64, name: "dap_frame_roundtrip" }) { mut t =>
+        let n = t.pick(40u64)
+        let payload = std.bytes.Bytes.with_capacity(n + 16u64)
+        payload.push_str("{\"seq\":")
+        payload.push_u64(1u64 + n)
+        payload.push_str(",\"m\":\"")
+        let i: u64 = 0u64
+        while i < n {
+            let b = 97u8 + t.pick(26u64).to_u8()
+            payload.push_byte(b)
+            i += 1u64
+        }
+        payload.push_str("é\"}")
+        let s = payload.to_str() catch {
+            std.Malformed { .. } => return false
+        }
+        let wire = encode_dap_frame(s)
+        let got = parse_dap_frame(wire.view_of()) catch {
+            e => return dap_error_code(e).is_empty() && false
+        }
+        got.body == s && got.content_length == std.bytes.of_str(s).len() && got.consumed == wire.len()
+    }
+}
+
+test "dap_header_too_large_body_too_large_leading_ws_and_wrapper_validation" {
+    let big_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 64u64)
+    let i: u64 = 0u64
+    while i < MAX_HEADER_BYTES + 32u64 {
+        big_hdr.push_byte(65u8)
+        i += 1u64
+    }
+    let hres = try parse_dap_frame(big_hdr.view_of())
+    assert hres.is_err()
+    match hres {
+        .Err(e) => assert dap_error_code(e) == "header_too_large"
+        .Ok(_) => assert false
+    }
+
+    let bres = try parse_dap_frame("Content-Length: 99999999\r\n\r\n{}")
+    assert bres.is_err()
+    match bres {
+        .Err(e) => assert dap_error_code(e) == "body_too_large"
+        .Ok(_) => assert false
+    }
+
+    let ovf = try parse_dap_frame("Content-Length: 999999999999999999999999999999\r\n\r\n{}")
+    assert ovf.is_err()
+    match ovf {
+        .Err(e) => assert dap_error_code(e) == "invalid_content_length"
+        .Ok(_) => assert false
+    }
+
+    let framed_ws = dap_dispatch_json("  Content-Length: 42\r\n\r\n{\"seq\":1,\"type\":\"request\",\"command\":\"x\"}")
+    assert framed_ws.contains("truncated_body")
+
+    let bad_state = dap_dispatch_json("{\"sessionState\":\"bogus_state\",\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"initialize\\\"}\"}")
+    assert bad_state.contains("\"ok\":false")
+    assert bad_state.contains("invalid_message")
+
+    let bad_eval_flag = dap_dispatch_json("{\"sessionState\":\"stopped\",\"allowEval\":\"false\",\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"evaluate\\\"}\"}")
+    assert bad_eval_flag.contains("\"ok\":false")
+    assert bad_eval_flag.contains("invalid_message")
+}

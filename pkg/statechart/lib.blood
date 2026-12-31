@@ -1,0 +1,1193 @@
+namespace blood_statechart
+
+// SCXML / XState-compatible hierarchical statechart engine supporting atomic,
+// compound, parallel, final, and shallow history states, guarded transitions,
+// entry/exit/transition actions, deterministic step interpreter, and bounded
+// BFS/DFS reachability, deadlock, livelock, and safety invariant model checker.
+// Zero host capabilities (`caps: []`), zero FFI.
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_CHECK_STATES: u64 = 512u64
+pub const MAX_CHECK_DEPTH: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum StateKind {
+    Atomic,
+    Compound,
+    Parallel,
+    Final,
+    History,
+}
+
+pub fn state_kind_str(k: StateKind) -> str {
+    match k {
+        .Atomic => "atomic"
+        .Compound => "compound"
+        .Parallel => "parallel"
+        .Final => "final"
+        .History => "history"
+    }
+}
+
+pub fn parse_state_kind(s: str) -> StateKind {
+    match s {
+        "compound" => .Compound
+        "parallel" => .Parallel
+        "final" => .Final
+        "history" => .History
+        _ => .Atomic
+    }
+}
+
+@derive(Show, Eq)
+pub struct StateNode {
+    pub id: str,
+    pub kind: StateKind,
+    pub parent: str,
+    pub initial: str,
+    pub on_entry: Vec<str>,
+    pub on_exit: Vec<str>,
+}
+
+@derive(Show, Eq)
+pub struct Transition {
+    pub source: str,
+    pub event: str,
+    pub target: str,
+    pub guard: str,
+    pub actions: Vec<str>,
+}
+
+@derive(Show, Eq)
+pub struct Statechart {
+    pub name: str,
+    pub initial: str,
+    pub states: Vec<StateNode>,
+    pub transitions: Vec<Transition>,
+}
+
+@derive(Show, Eq)
+pub struct ContextVar {
+    pub key: str,
+    pub val: str,
+}
+
+@derive(Show, Eq)
+pub struct HistoryEntry {
+    pub compound_id: str,
+    pub last_child: str,
+}
+
+@derive(Show, Eq)
+pub struct Configuration {
+    pub active: Vec<str>,
+    pub context: Vec<ContextVar>,
+    pub history: Vec<HistoryEntry>,
+    pub is_done: bool,
+}
+
+@derive(Show, Eq)
+pub struct StepResult {
+    pub taken: bool,
+    pub event: str,
+    pub actions: Vec<str>,
+    pub config: Configuration,
+}
+
+@derive(Show, Eq)
+pub struct ModelCheckReport {
+    pub ok: bool,
+    pub search_mode: str,
+    pub states_explored: u64,
+    pub truncated: bool,
+    pub reachable: Vec<str>,
+    pub unreachable: Vec<str>,
+    pub deadlocks: Vec<str>,
+    pub livelock_found: bool,
+    pub livelock_trace: Vec<str>,
+    pub invariant_violated: bool,
+    pub violation_state: str,
+    pub violation_trace: Vec<str>,
+}
+
+// ============================================================================
+// Context & Guard Evaluator
+// ============================================================================
+
+priv fn get_ctx(ctx: [ContextVar], key: str) -> str {
+    let i: u64 = 0u64
+    while i < ctx.len() {
+        if ctx[i].key == key {
+            return ctx[i].val.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn str_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_unique(mut xs: Vec<str>, item: str) {
+    if !str_contains(xs.view_of(), item) {
+        xs.push(item.clone())
+    }
+}
+
+priv fn clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_ctx(xs: [ContextVar]) -> Vec<ContextVar> {
+    let out: Vec<ContextVar> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(ContextVar { key: xs[i].key.clone(), val: xs[i].val.clone() })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_hist(xs: [HistoryEntry]) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(HistoryEntry { compound_id: xs[i].compound_id.clone(), last_child: xs[i].last_child.clone() })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_config(c: Configuration) -> Configuration {
+    Configuration {
+        active: clone_strs(c.active.view_of()),
+        context: clone_ctx(c.context.view_of()),
+        history: clone_hist(c.history.view_of()),
+        is_done: c.is_done,
+    }
+}
+
+priv fn eval_atom(expr_raw: str, active: [str], ctx: [ContextVar]) -> bool {
+    let expr = expr_raw.trim()
+    if expr.is_empty() || expr == "true" {
+        return true
+    }
+    if expr == "false" {
+        return false
+    }
+    if expr.starts_with("!") {
+        return !eval_atom(expr[1u64..expr.len()], active, ctx)
+    }
+    if expr.starts_with("active:") {
+        let sid = expr[7u64..expr.len()].trim()
+        return str_contains(active, sid)
+    }
+    let ops: Vec<str> = ["==", "!=", "<=", ">=", "<", ">"]
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        let op = ops[oi]
+        let pos_opt = try expr.find(op)
+        if pos_opt is .Ok(pos) {
+            let lhs = expr[0u64..pos].trim()
+            let rhs = expr[(pos + op.len())..expr.len()].trim()
+            let lv = get_ctx(ctx, lhs)
+            let rv = if rhs.starts_with("\"") && rhs.ends_with("\"") && rhs.len() >= 2u64 {
+                rhs[1u64..(rhs.len() - 1u64)].clone()
+            } else {
+                rhs.clone()
+            }
+            if op == "==" { return lv == rv }
+            if op == "!=" { return lv != rv }
+            let li = std.num.parse_i64(lv) catch {
+                std.Malformed { .. } => return false
+                std.Overflow { .. } => return false
+            }
+            let ri = std.num.parse_i64(rv) catch {
+                std.Malformed { .. } => return false
+                std.Overflow { .. } => return false
+            }
+            if op == "<=" { return li <= ri }
+            if op == ">=" { return li >= ri }
+            if op == "<" { return li < ri }
+            if op == ">" { return li > ri }
+        }
+        oi += 1u64
+    }
+    get_ctx(ctx, expr) == "true"
+}
+
+priv fn skip_ws_bytes(src: [u8], pos_in: u64) -> u64 {
+    let pos = pos_in
+    while pos < src.len() && (src[pos] == 32u8 || src[pos] == 9u8 || src[pos] == 10u8 || src[pos] == 13u8) {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn parse_expr_or(src: [u8], pos_in: u64, active: [str], ctx: [ContextVar], depth: u64) -> (bool, u64, bool) {
+    if depth > 64u64 {
+        return (false, pos_in, false)
+    }
+    let (acc, next_p, ok) = parse_expr_and(src, pos_in, active, ctx, depth + 1u64)
+    if !ok {
+        return (false, next_p, false)
+    }
+    let pos = skip_ws_bytes(src, next_p)
+    while pos + 1u64 < src.len() && src[pos] == 124u8 && src[pos + 1u64] == 124u8 {
+        let (rhs, np2, ok2) = parse_expr_and(src, pos + 2u64, active, ctx, depth + 1u64)
+        if !ok2 {
+            return (false, np2, false)
+        }
+        acc = acc || rhs
+        pos = skip_ws_bytes(src, np2)
+    }
+    (acc, pos, true)
+}
+
+priv fn parse_expr_and(src: [u8], pos_in: u64, active: [str], ctx: [ContextVar], depth: u64) -> (bool, u64, bool) {
+    if depth > 64u64 {
+        return (false, pos_in, false)
+    }
+    let (acc, next_p, ok) = parse_expr_unary(src, pos_in, active, ctx, depth + 1u64)
+    if !ok {
+        return (false, next_p, false)
+    }
+    let pos = skip_ws_bytes(src, next_p)
+    while pos + 1u64 < src.len() && src[pos] == 38u8 && src[pos + 1u64] == 38u8 {
+        let (rhs, np2, ok2) = parse_expr_unary(src, pos + 2u64, active, ctx, depth + 1u64)
+        if !ok2 {
+            return (false, np2, false)
+        }
+        acc = acc && rhs
+        pos = skip_ws_bytes(src, np2)
+    }
+    (acc, pos, true)
+}
+
+priv fn parse_expr_unary(src: [u8], pos_in: u64, active: [str], ctx: [ContextVar], depth: u64) -> (bool, u64, bool) {
+    if depth > 64u64 {
+        return (false, pos_in, false)
+    }
+    let pos = skip_ws_bytes(src, pos_in)
+    if pos >= src.len() {
+        return (false, pos, false)
+    }
+    if src[pos] == 33u8 {
+        let (v, np, ok) = parse_expr_unary(src, pos + 1u64, active, ctx, depth + 1u64)
+        return (!v, np, ok)
+    }
+    if src[pos] == 40u8 {
+        let (v, np, ok) = parse_expr_or(src, pos + 1u64, active, ctx, depth + 1u64)
+        if !ok {
+            return (false, np, false)
+        }
+        let end_p = skip_ws_bytes(src, np)
+        if end_p >= src.len() || src[end_p] != 41u8 {
+            return (false, end_p, false)
+        }
+        return (v, end_p + 1u64, true)
+    }
+    // Scan atomic predicate up to unquoted `&&`, `||`, or `)`
+    let start = pos
+    let in_quote = false
+    while pos < src.len() {
+        let b = src[pos]
+        if b == 34u8 {
+            in_quote = !in_quote
+            pos += 1u64
+        } else if !in_quote && (b == 41u8 || (pos + 1u64 < src.len() && ((b == 38u8 && src[pos + 1u64] == 38u8) || (b == 124u8 && src[pos + 1u64] == 124u8)))) {
+            break
+        } else {
+            pos += 1u64
+        }
+    }
+    if in_quote || pos == start {
+        return (false, pos, false)
+    }
+    let atom_s = std.text.from_utf8_slice(src[start..pos]) catch {
+        std.Malformed { .. } => return (false, pos, false)
+    }
+    (eval_atom(atom_s, active, ctx), pos, true)
+}
+
+/// Evaluates guard/invariant expressions supporting parentheses `(...)`, `&&`, `||`, `!`,
+/// `active:<stateId>`, and `key == / != / < / <= / > / >= value`.
+pub fn eval_expr(expr_raw: str, active: [str], ctx: [ContextVar]) -> bool {
+    let expr = expr_raw.trim()
+    if expr.is_empty() {
+        return true
+    }
+    let src: [u8] = expr
+    let (val, end_p, ok) = parse_expr_or(src, 0u64, active, ctx, 0u64)
+    if !ok {
+        return false
+    }
+    skip_ws_bytes(src, end_p) == src.len() && val
+}
+
+// ============================================================================
+// Hierarchy Helpers & Deterministic Step Interpreter
+// ============================================================================
+
+priv fn find_node_idx(chart: Statechart, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < chart.states.len() {
+        if chart.states[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ancestors_of(chart: Statechart, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = id.clone()
+    let depth: u64 = 0u64
+    while !cur.is_empty() && depth < 32u64 {
+        out.push(cur.clone())
+        let .Some(idx) = find_node_idx(chart, cur) else { break }
+        cur = chart.states[idx].parent.clone()
+        depth += 1u64
+    }
+    out
+}
+
+priv fn get_history(hist: [HistoryEntry], compound_id: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < hist.len() {
+        if hist[i].compound_id == compound_id {
+            return .Some(hist[i].last_child.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn set_history(mut hist: Vec<HistoryEntry>, compound_id: str, child: str) {
+    let i: u64 = 0u64
+    while i < hist.len() {
+        if hist[i].compound_id == compound_id {
+            hist[i] = HistoryEntry { compound_id: compound_id.clone(), last_child: child.clone() }
+            return
+        }
+        i += 1u64
+    }
+    hist.push(HistoryEntry { compound_id: compound_id.clone(), last_child: child.clone() })
+}
+
+priv fn enter_state(
+    chart: Statechart,
+    state_id: str,
+    mut active: Vec<str>,
+    hist: [HistoryEntry],
+    mut actions: Vec<str>,
+    depth: u64,
+) {
+    if depth > 32u64 {
+        return
+    }
+    let .Some(idx) = find_node_idx(chart, state_id) else { return }
+    let node = chart.states[idx]
+    // Resolve shallow history nodes to previously saved child, node initial, or parent initial
+    if node.kind == .History {
+        let saved = get_history(hist, node.parent)
+        let target = if saved is .Some(s) {
+            s
+        } else if !node.initial.is_empty() {
+            node.initial.clone()
+        } else if find_node_idx(chart, node.parent) is .Some(pidx) {
+            chart.states[pidx].initial.clone()
+        } else {
+            ""
+        }
+        if !target.is_empty() {
+            enter_state(chart, target, mut active, hist, mut actions, depth + 1u64)
+        }
+        return
+    }
+    if !str_contains(active.view_of(), node.id) {
+        active.push(node.id.clone())
+        let ai: u64 = 0u64
+        while ai < node.on_entry.len() {
+            actions.push(node.on_entry[ai].clone())
+            ai += 1u64
+        }
+    }
+    if node.kind == .Compound && !node.initial.is_empty() {
+        enter_state(chart, node.initial, mut active, hist, mut actions, depth + 1u64)
+    } else if node.kind == .Parallel {
+        let i: u64 = 0u64
+        while i < chart.states.len() {
+            if chart.states[i].parent == node.id && chart.states[i].kind != .History {
+                enter_state(chart, chart.states[i].id, mut active, hist, mut actions, depth + 1u64)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn compute_is_done(chart: Statechart, active: [str]) -> bool {
+    if active.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < active.len() {
+        if find_node_idx(chart, active[i]) is .Some(idx) {
+            let n = chart.states[idx]
+            if n.kind == .Final && n.parent.is_empty() {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    // Parallel completion: every parallel state whose direct child regions all hold an active Final child
+    let j: u64 = 0u64
+    while j < chart.states.len() {
+        if chart.states[j].kind == .Parallel && str_contains(active, chart.states[j].id) {
+            let pid = chart.states[j].id
+            let regions: u64 = 0u64
+            let done_regions: u64 = 0u64
+            let k: u64 = 0u64
+            while k < chart.states.len() {
+                if chart.states[k].parent == pid && chart.states[k].kind != .History {
+                    regions += 1u64
+                    let rid = chart.states[k].id
+                    let rdone = chart.states[k].kind == .Final && str_contains(active, rid)
+                    let m: u64 = 0u64
+                    while m < chart.states.len() {
+                        if chart.states[m].parent == rid && chart.states[m].kind == .Final && str_contains(active, chart.states[m].id) {
+                            rdone = true
+                        }
+                        m += 1u64
+                    }
+                    if rdone { done_regions += 1u64 }
+                }
+                k += 1u64
+            }
+            if regions > 0u64 && done_regions == regions {
+                return true
+            }
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Computes the initial active configuration for a statechart.
+pub fn initial_config(chart: Statechart, context: [ContextVar]) -> (Configuration, Vec<str>) {
+    let active: Vec<str> = []
+    let actions: Vec<str> = []
+    if !chart.initial.is_empty() {
+        enter_state(chart, chart.initial, mut active, [], mut actions, 0u64)
+    }
+    let done = compute_is_done(chart, active.view_of())
+    (Configuration { active, context: clone_ctx(context), history: [], is_done: done }, actions)
+}
+
+priv fn find_lca(chart: Statechart, a: str, b: str) -> str {
+    let anc_a = ancestors_of(chart, a)
+    let anc_b = ancestors_of(chart, b)
+    let i: u64 = 0u64
+    while i < anc_a.len() {
+        if str_contains(anc_b.view_of(), anc_a[i]) && anc_a[i] != a && anc_a[i] != b {
+            return anc_a[i].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn is_descendant_of(chart: Statechart, candidate: str, ancestor: str) -> bool {
+    if ancestor.is_empty() {
+        return true
+    }
+    let ancs = ancestors_of(chart, candidate)
+    let i: u64 = 1u64
+    while i < ancs.len() {
+        if ancs[i] == ancestor {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Performs one deterministic SCXML-style transition step for `event`.
+pub fn step_statechart(chart: Statechart, config: Configuration, event: str) -> StepResult {
+    let actions: Vec<str> = []
+    let chosen_idx: u64 = 0u64
+    let found = false
+    // Select first enabled transition matching active state and guard
+    // (reverse order over active checks innermost states before ancestors).
+    let ai = config.active.len()
+    while ai > 0u64 && !found {
+        ai -= 1u64
+        let sid = config.active[ai]
+        let ti: u64 = 0u64
+        while ti < chart.transitions.len() {
+            let tr = chart.transitions[ti]
+            if tr.source == sid && tr.event == event && eval_expr(tr.guard, config.active.view_of(), config.context.view_of()) {
+                chosen_idx = ti
+                found = true
+                break
+            }
+            ti += 1u64
+        }
+    }
+    if !found {
+        return StepResult { taken: false, event: event.clone(), actions, config: clone_config(config) }
+    }
+    let tr = chart.transitions[chosen_idx]
+    let lca = find_lca(chart, tr.source, tr.target)
+    let next_hist = clone_hist(config.history.view_of())
+
+    // Save shallow history for any compound states we are exiting, and run exit actions bottom-up
+    let next_active: Vec<str> = []
+    let ei = config.active.len()
+    while ei > 0u64 {
+        ei -= 1u64
+        let aid = config.active[ei]
+        let should_exit = aid == tr.source || (is_descendant_of(chart, aid, lca) && aid != lca)
+        if should_exit {
+            if find_node_idx(chart, aid) is .Some(nidx) {
+                let node = chart.states[nidx]
+                if !node.parent.is_empty() && node.parent != lca {
+                    if find_node_idx(chart, node.parent) is .Some(pidx) {
+                        if chart.states[pidx].kind == .Compound {
+                            set_history(mut next_hist, node.parent, node.id)
+                        }
+                    }
+                }
+                let xi: u64 = 0u64
+                while xi < node.on_exit.len() {
+                    actions.push(node.on_exit[xi].clone())
+                    xi += 1u64
+                }
+            }
+        }
+    }
+    let ki: u64 = 0u64
+    while ki < config.active.len() {
+        let aid = config.active[ki]
+        let exited = aid == tr.source || (is_descendant_of(chart, aid, lca) && aid != lca)
+        if !exited {
+            next_active.push(aid.clone())
+        }
+        ki += 1u64
+    }
+
+    // Transition actions
+    let tai: u64 = 0u64
+    while tai < tr.actions.len() {
+        actions.push(tr.actions[tai].clone())
+        tai += 1u64
+    }
+
+    // Enter target ancestors between LCA and target (top-down), then target subtree
+    let t_ancs = ancestors_of(chart, tr.target)
+    let ri = t_ancs.len()
+    while ri > 1u64 {
+        ri -= 1u64
+        let anc_id = t_ancs[ri]
+        if anc_id != lca && is_descendant_of(chart, anc_id, lca) && !str_contains(next_active.view_of(), anc_id) {
+            next_active.push(anc_id.clone())
+            if find_node_idx(chart, anc_id) is .Some(nidx) {
+                let ai2: u64 = 0u64
+                while ai2 < chart.states[nidx].on_entry.len() {
+                    actions.push(chart.states[nidx].on_entry[ai2].clone())
+                    ai2 += 1u64
+                }
+            }
+        }
+    }
+    enter_state(chart, tr.target, mut next_active, next_hist.view_of(), mut actions, 0u64)
+
+    let done = compute_is_done(chart, next_active.view_of())
+    StepResult {
+        taken: true,
+        event: event.clone(),
+        actions,
+        config: Configuration {
+            active: next_active,
+            context: clone_ctx(config.context.view_of()),
+            history: next_hist,
+            is_done: done,
+        },
+    }
+}
+
+// ============================================================================
+// Bounded BFS / DFS Model Checker (Reachability, Deadlock, Livelock, Invariant)
+// ============================================================================
+
+priv fn canonical_active_key(active: [str]) -> str {
+    let sorted = clone_strs(active)
+    sorted.sort()
+    std.text.join(sorted, "+")
+}
+
+priv fn canonical_config_key(cfg: Configuration) -> str {
+    let act = canonical_active_key(cfg.active.view_of())
+    if cfg.history.len() == 0u64 {
+        return act
+    }
+    let hparts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cfg.history.len() {
+        hparts.push("${cfg.history[i].compound_id}=${cfg.history[i].last_child}")
+        i += 1u64
+    }
+    hparts.sort()
+    let hstr = std.text.join(hparts, ",")
+    "$act|$hstr"
+}
+
+priv fn find_key_idx(keys: [str], needle: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn alphabet_of(chart: Statechart) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < chart.transitions.len() {
+        push_unique(mut out, chart.transitions[i].event)
+        i += 1u64
+    }
+    out
+}
+
+priv struct SearchItem {
+    pub node_id: u64,
+    pub config: Configuration,
+    pub trace: Vec<str>,
+    pub depth: u64,
+}
+
+/// Runs bounded BFS (or DFS when `use_dfs == true`) model checking on `chart`,
+/// using iterative Tarjan SCC analysis to report true terminal-SCC livelocks
+/// (cycles with no exit path to outside the SCC and no `is_done` or truncated edge).
+pub fn model_check(
+    chart: Statechart,
+    context: [ContextVar],
+    invariant_expr: str,
+    max_states_in: u64,
+    max_depth_in: u64,
+    use_dfs: bool,
+) -> ModelCheckReport {
+    let max_states = if max_states_in == 0u64 || max_states_in > MAX_CHECK_STATES { MAX_CHECK_STATES } else { max_states_in }
+    let max_depth = if max_depth_in == 0u64 || max_depth_in > MAX_CHECK_DEPTH { MAX_CHECK_DEPTH } else { max_depth_in }
+    let events = alphabet_of(chart)
+    let (init_cfg, _) = initial_config(chart, context)
+    let init_key = canonical_config_key(init_cfg)
+
+    let node_keys: Vec<str> = [init_key]
+    let node_done: Vec<bool> = [init_cfg.is_done]
+    let node_expanded: Vec<bool> = [false]
+    let node_trunc: Vec<bool> = [false]
+    let node_self_loop: Vec<bool> = [false]
+    let node_edges: Vec<Vec<u64>> = [[]]
+    let node_traces: Vec<Vec<str>> = [[]]
+    let node_cycle_ev: Vec<str> = [""]
+
+    let frontier: Vec<SearchItem> = [SearchItem { node_id: 0u64, config: init_cfg, trace: [], depth: 0u64 }]
+    let head: u64 = 0u64
+    let states_explored: u64 = 0u64
+    let reachable_states: Vec<str> = []
+    let deadlocks: Vec<str> = []
+    let invariant_violated = false
+    let violation_state = ""
+    let violation_trace: Vec<str> = []
+    let truncated = false
+
+    while (if use_dfs { frontier.len() > 0u64 } else { head < frontier.len() }) {
+        if states_explored >= max_states {
+            truncated = true
+            break
+        }
+        let item = if use_dfs {
+            frontier.pop() catch { NotFound { .. } => break }
+        } else {
+            let cur_item = SearchItem {
+                node_id: frontier[head].node_id,
+                config: clone_config(frontier[head].config),
+                trace: clone_strs(frontier[head].trace.view_of()),
+                depth: frontier[head].depth,
+            }
+            head += 1u64
+            cur_item
+        }
+        let uid = item.node_id
+        if node_expanded[uid] {
+            continue
+        }
+        node_expanded[uid] = true
+        states_explored += 1u64
+        let act_key = canonical_active_key(item.config.active.view_of())
+
+        // Record individual active states as reachable
+        let ai: u64 = 0u64
+        while ai < item.config.active.len() {
+            push_unique(mut reachable_states, item.config.active[ai])
+            ai += 1u64
+        }
+
+        // Check safety invariant
+        if !invariant_violated && !invariant_expr.trim().is_empty() {
+            if !eval_expr(invariant_expr, item.config.active.view_of(), item.config.context.view_of()) {
+                invariant_violated = true
+                violation_state = act_key.clone()
+                violation_trace = clone_strs(item.trace.view_of())
+            }
+        }
+
+        // Explore outgoing enabled events
+        let outgoing: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev = events[ei]
+            let sr = step_statechart(chart, item.config, ev)
+            if sr.taken {
+                outgoing += 1u64
+                let next_key = canonical_config_key(sr.config)
+                let existing = find_key_idx(node_keys.view_of(), next_key)
+                if existing is .Some(vid) {
+                    node_edges[uid].push(vid)
+                    if vid == uid {
+                        node_self_loop[uid] = true
+                        if node_cycle_ev[uid].is_empty() {
+                            node_cycle_ev[uid] = ev.clone()
+                        }
+                    } else if node_cycle_ev[uid].is_empty() {
+                        node_cycle_ev[uid] = ev.clone()
+                    }
+                    if !node_expanded[vid] && item.depth >= max_depth {
+                        node_trunc[uid] = true
+                        truncated = true
+                    }
+                } else {
+                    if item.depth < max_depth {
+                        let vid = node_keys.len()
+                        let next_trace = clone_strs(item.trace.view_of())
+                        next_trace.push(ev.clone())
+                        node_keys.push(next_key)
+                        node_done.push(sr.config.is_done)
+                        node_expanded.push(false)
+                        node_trunc.push(false)
+                        node_self_loop.push(false)
+                        node_edges.push([])
+                        node_traces.push(clone_strs(next_trace.view_of()))
+                        node_cycle_ev.push("")
+                        node_edges[uid].push(vid)
+                        if node_cycle_ev[uid].is_empty() {
+                            node_cycle_ev[uid] = ev.clone()
+                        }
+                        frontier.push(SearchItem { node_id: vid, config: sr.config, trace: next_trace, depth: item.depth + 1u64 })
+                    } else {
+                        node_trunc[uid] = true
+                        truncated = true
+                    }
+                }
+            }
+            ei += 1u64
+        }
+        if outgoing == 0u64 && !item.config.is_done {
+            push_unique(mut deadlocks, act_key)
+        }
+    }
+
+    // Iterative Tarjan SCC analysis for exact terminal-SCC livelock detection
+    let n = node_keys.len()
+    let disc: Vec<u64> = []
+    let low: Vec<u64> = []
+    let on_stack: Vec<bool> = []
+    let scc_id: Vec<u64> = []
+    let zi: u64 = 0u64
+    while zi < n {
+        disc.push(0u64)
+        low.push(0u64)
+        on_stack.push(false)
+        scc_id.push(0u64)
+        zi += 1u64
+    }
+    let tarjan_stack: Vec<u64> = []
+    let scc_sizes: Vec<u64> = []
+    let next_disc: u64 = 1u64
+    let num_sccs: u64 = 0u64
+    let call_u: Vec<u64> = []
+    let call_ei: Vec<u64> = []
+
+    let start: u64 = 0u64
+    while start < n {
+        if node_expanded[start] && disc[start] == 0u64 {
+            disc[start] = next_disc
+            low[start] = next_disc
+            next_disc += 1u64
+            tarjan_stack.push(start)
+            on_stack[start] = true
+            call_u.push(start)
+            call_ei.push(0u64)
+            while call_u.len() > 0u64 {
+                let top = call_u.len() - 1u64
+                let u = call_u[top]
+                let ce = call_ei[top]
+                if ce < node_edges[u].len() {
+                    call_ei[top] = ce + 1u64
+                    let v = node_edges[u][ce]
+                    if !node_expanded[v] {
+                        node_trunc[u] = true
+                    } else if disc[v] == 0u64 {
+                        disc[v] = next_disc
+                        low[v] = next_disc
+                        next_disc += 1u64
+                        tarjan_stack.push(v)
+                        on_stack[v] = true
+                        call_u.push(v)
+                        call_ei.push(0u64)
+                    } else if on_stack[v] && disc[v] < low[u] {
+                        low[u] = disc[v]
+                    }
+                } else {
+                    let _ = call_u.pop() catch { NotFound { .. } => 0u64 }
+                    let _ = call_ei.pop() catch { NotFound { .. } => 0u64 }
+                    if call_u.len() > 0u64 {
+                        let p = call_u[call_u.len() - 1u64]
+                        if low[u] < low[p] {
+                            low[p] = low[u]
+                        }
+                    }
+                    if low[u] == disc[u] {
+                        let sz: u64 = 0u64
+                        loop {
+                            let w = tarjan_stack.pop() catch { NotFound { .. } => break }
+                            on_stack[w] = false
+                            scc_id[w] = num_sccs
+                            sz += 1u64
+                            if w == u {
+                                break
+                            }
+                        }
+                        scc_sizes.push(sz)
+                        num_sccs += 1u64
+                    }
+                }
+            }
+        }
+        start += 1u64
+    }
+
+    let livelock_found = false
+    let livelock_trace: Vec<str> = []
+    let cid: u64 = 0u64
+    while cid < num_sccs && !livelock_found {
+        let has_exit = false
+        let has_done = false
+        let has_trunc = false
+        let has_self = false
+        let has_rep = false
+        let rep: u64 = 0u64
+        let u: u64 = 0u64
+        while u < n {
+            if node_expanded[u] && scc_id[u] == cid {
+                if !has_rep {
+                    rep = u
+                    has_rep = true
+                }
+                if node_done[u] { has_done = true }
+                if node_trunc[u] { has_trunc = true }
+                if node_self_loop[u] { has_self = true }
+                let eidx: u64 = 0u64
+                while eidx < node_edges[u].len() {
+                    let v = node_edges[u][eidx]
+                    if !node_expanded[v] {
+                        has_trunc = true
+                    } else if scc_id[v] != cid {
+                        has_exit = true
+                    }
+                    eidx += 1u64
+                }
+            }
+            u += 1u64
+        }
+        if has_rep && !has_exit && !has_done && !has_trunc && (scc_sizes[cid] > 1u64 || has_self) {
+            livelock_found = true
+            livelock_trace = clone_strs(node_traces[rep].view_of())
+            if !node_cycle_ev[rep].is_empty() {
+                livelock_trace.push(node_cycle_ev[rep].clone())
+            }
+        }
+        cid += 1u64
+    }
+
+    let unreachable: Vec<str> = []
+    let si: u64 = 0u64
+    while si < chart.states.len() {
+        let nd = chart.states[si]
+        if nd.kind != .History && !str_contains(reachable_states.view_of(), nd.id) {
+            unreachable.push(nd.id.clone())
+        }
+        si += 1u64
+    }
+
+    let ok = deadlocks.len() == 0u64 && !livelock_found && !invariant_violated
+    ModelCheckReport {
+        ok,
+        search_mode: if use_dfs { "dfs" } else { "bfs" },
+        states_explored,
+        truncated,
+        reachable: reachable_states,
+        unreachable,
+        deadlocks,
+        livelock_found,
+        livelock_trace,
+        invariant_violated,
+        violation_state,
+        violation_trace,
+    }
+}
+
+// ============================================================================
+// JSON Entrypoint (CLI / WASM)
+// ============================================================================
+
+priv fn read_str_vec(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (c.opt_field(key) catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+        let it = arr
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = el else { break }
+            if (try ec.as_str()) is .Ok(s) {
+                out.push(s)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn push_json_strs(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, xs[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+/// JSON entrypoint accepting:
+/// `{"name":"...","initial":"...","states":[...],"transitions":[...],"context":{...},"invariant":"...","mode":"bfs","events":[...]}`.
+pub fn statechart_check_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let cur = std.json.Cursor.new(input)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => {
+            out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"malformed JSON\"}}")
+            return
+        }
+    }
+    if k != .Object {
+        out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"expected JSON object\"}}")
+        return
+    }
+    let chk = std.json.Cursor.new(input)
+    chk.skip_value() catch {
+        std.json.Bad { .. } => {
+            out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"malformed JSON object\"}}")
+            return
+        }
+    }
+    if !chk.at_end() {
+        out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"trailing bytes\"}}")
+        return
+    }
+
+    let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }) ?? "chart"
+    let initial = (cur.opt_str("initial") catch { std.json.Bad { .. } => .None }) ?? ""
+    let invariant = (cur.opt_str("invariant") catch { std.json.Bad { .. } => .None }) ?? ""
+    let mode = (cur.opt_str("mode") catch { std.json.Bad { .. } => .None }) ?? "bfs"
+    let max_states: u64 = match (try cur.opt_u64("maxStates")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => 256u64
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"maxStates must be unsigned integer\"}}")
+            return
+        }
+    }
+    let max_depth: u64 = match (try cur.opt_u64("maxDepth")) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => 16u64
+        .Err(_) => {
+            out.push_str("{\"protocol\":\"scxml-statechart\",\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"maxDepth must be unsigned integer\"}}")
+            return
+        }
+    }
+
+    let states: Vec<StateNode> = []
+    if (cur.opt_field("states") catch { std.json.Bad { .. } => .None }) is .Some(sarr) {
+        let sit = sarr
+        let si: u64 = 0u64
+        while si < 128u64 {
+            let el = sit.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(sc) = el else { break }
+            let sid = (sc.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
+            let skind = parse_state_kind((sc.opt_str("kind") catch { std.json.Bad { .. } => .None }) ?? "atomic")
+            let parent = (sc.opt_str("parent") catch { std.json.Bad { .. } => .None }) ?? ""
+            let sinit = (sc.opt_str("initial") catch { std.json.Bad { .. } => .None }) ?? ""
+            let on_entry = read_str_vec(sc, "onEntry")
+            let on_exit = read_str_vec(sc, "onExit")
+            if !sid.is_empty() {
+                states.push(StateNode { id: sid, kind: skind, parent, initial: sinit, on_entry, on_exit })
+            }
+            si += 1u64
+        }
+    }
+
+    let transitions: Vec<Transition> = []
+    if (cur.opt_field("transitions") catch { std.json.Bad { .. } => .None }) is .Some(tarr) {
+        let tit = tarr
+        let ti: u64 = 0u64
+        while ti < 256u64 {
+            let el = tit.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(tc) = el else { break }
+            let source = (tc.opt_str("source") catch { std.json.Bad { .. } => .None }) ?? ""
+            let event = (tc.opt_str("event") catch { std.json.Bad { .. } => .None }) ?? ""
+            let target = (tc.opt_str("target") catch { std.json.Bad { .. } => .None }) ?? ""
+            let guard = (tc.opt_str("guard") catch { std.json.Bad { .. } => .None }) ?? ""
+            let actions = read_str_vec(tc, "actions")
+            if !source.is_empty() && !event.is_empty() && !target.is_empty() {
+                transitions.push(Transition { source, event, target, guard, actions })
+            }
+            ti += 1u64
+        }
+    }
+
+    let ctx: Vec<ContextVar> = []
+    if (cur.opt_field("context") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+        let cit = cc
+        let ci: u64 = 0u64
+        while ci < 64u64 {
+            let el = cit.next_field() catch { std.json.Bad { .. } => .None }
+            let .Some(f) = el else { break }
+            let fk_opt = try f.key_str()
+            let .Ok(fk) = fk_opt else {
+                ci += 1u64
+                continue
+            }
+            if !fk.is_empty() {
+                let vc = f.value
+                let vk = vc.kind() catch { std.json.Bad { .. } => .Null }
+                let vs = match vk {
+                    .Str => match (try vc.as_str()) {
+                        .Ok(s) => s
+                        .Err(_) => "invalid"
+                    }
+                    .Bool => match (try vc.as_bool()) {
+                        .Ok(b) => if b { "true" } else { "false" }
+                        .Err(_) => "false"
+                    }
+                    .Number => match (try vc.raw()) {
+                        .Ok(rb) => std.text.from_utf8_slice(rb) catch { std.Malformed { .. } => "0" }
+                        .Err(_) => "0"
+                    }
+                    _ => ""
+                }
+                let updated = false
+                let ui: u64 = 0u64
+                while ui < ctx.len() {
+                    if ctx[ui].key == fk {
+                        ctx[ui] = ContextVar { key: fk.clone(), val: vs.clone() }
+                        updated = true
+                        break
+                    }
+                    ui += 1u64
+                }
+                if !updated {
+                    ctx.push(ContextVar { key: fk, val: vs })
+                }
+            }
+            ci += 1u64
+        }
+    }
+
+    let chart = Statechart { name, initial, states, transitions }
+    let rep = model_check(chart, ctx.view_of(), invariant, max_states, max_depth, mode == "dfs")
+
+    // Optional event trace replay
+    let step_events = read_str_vec(cur, "events")
+    let (cfg, trace_actions) = initial_config(chart, ctx.view_of())
+    let si2: u64 = 0u64
+    while si2 < step_events.len() {
+        let sr = step_statechart(chart, cfg, step_events[si2])
+        let ai2: u64 = 0u64
+        while ai2 < sr.actions.len() {
+            trace_actions.push(sr.actions[ai2].clone())
+            ai2 += 1u64
+        }
+        cfg = sr.config
+        si2 += 1u64
+    }
+
+    out.push_str("{\"protocol\":\"scxml-statechart\",\"name\":")
+    std.json.push_str(mut out, chart.name)
+    out.push_str(",\"ok\":")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str(",\"searchMode\":")
+    std.json.push_str(mut out, rep.search_mode)
+    out.push_str(",\"statesExplored\":")
+    out.push_u64(rep.states_explored)
+    out.push_str(",\"truncated\":")
+    out.push_str(if rep.truncated { "true" } else { "false" })
+    out.push_str(",\"reachable\":")
+    push_json_strs(mut out, rep.reachable.view_of())
+    out.push_str(",\"unreachable\":")
+    push_json_strs(mut out, rep.unreachable.view_of())
+    out.push_str(",\"deadlocks\":")
+    push_json_strs(mut out, rep.deadlocks.view_of())
+    out.push_str(",\"livelockFound\":")
+    out.push_str(if rep.livelock_found { "true" } else { "false" })
+    out.push_str(",\"livelockTrace\":")
+    push_json_strs(mut out, rep.livelock_trace.view_of())
+    out.push_str(",\"invariantViolated\":")
+    out.push_str(if rep.invariant_violated { "true" } else { "false" })
+    out.push_str(",\"violationState\":")
+    std.json.push_str(mut out, rep.violation_state)
+    out.push_str(",\"violationTrace\":")
+    push_json_strs(mut out, rep.violation_trace.view_of())
+    out.push_str(",\"finalActive\":")
+    push_json_strs(mut out, cfg.active.view_of())
+    out.push_str(",\"finalDone\":")
+    out.push_str(if cfg.is_done { "true" } else { "false" })
+    out.push_str(",\"traceActions\":")
+    push_json_strs(mut out, trace_actions.view_of())
+    out.push_str(",\"error\":null}")
+}
+
+pub fn statechart_check_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    statechart_check_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,639 @@
+namespace blood_intoto
+
+// DSSE v1 envelope parser + canonical Pre-Authentication Encoding (PAE),
+// in-toto Statement v1, SLSA v1.0 Build Provenance digest verification (real
+// SHA-256 via `std.crypto.sha256` + constant-time `std.crypto.ct_eq`), and
+// deny-by-default Sigstore Bundle structural policy evaluator over
+// `VerifySigCap` / `TransparencyLogCap` algebraic effects.
+//
+// SECURITY NOTE: `StructuralSigCap` and `StructuralLogCap` perform
+// NON-CRYPTOGRAPHIC structural checks only. Callers MUST provide audited
+// cryptographic verifier layers (e.g. `crypto.awslc` / WebCrypto) for
+// production signature and Rekor/CT log verification.
+
+pub const VERSION: str = "0.1.0"
+pub const INTOTO_STATEMENT_V1: str = "https://in-toto.io/Statement/v1"
+pub const SLSA_PROVENANCE_V1: str = "https://slsa.dev/provenance/v1"
+
+@derive(Show, Eq)
+pub struct DsseSignature {
+    pub keyid: str,
+    pub sig_b64: str,
+}
+
+@derive(Show, Eq)
+pub struct DsseEnvelope {
+    pub payload_type: str,
+    pub payload_b64: str,
+    pub payload_bytes: Vec<u8>,
+    pub signatures: Vec<DsseSignature>,
+}
+
+@derive(Show, Eq)
+pub struct Subject {
+    pub name: str,
+    pub sha256: str,
+}
+
+@derive(Show, Eq)
+pub struct DependencyRef {
+    pub uri: str,
+    pub sha256: str,
+}
+
+@derive(Show, Eq)
+pub struct ProvenanceStatement {
+    pub statement_type: str,
+    pub predicate_type: str,
+    pub build_type: str,
+    pub builder_id: str,
+    pub invocation_id: str,
+    pub subjects: Vec<Subject>,
+    pub resolved_deps: Vec<DependencyRef>,
+}
+
+@derive(Show, Eq)
+pub struct TlogEntry {
+    pub log_id: str,
+    pub integrated_time: u64,
+    pub body_sha256: str,
+}
+
+@derive(Show, Eq)
+pub struct PolicyConfig {
+    pub allowed_builders: Vec<str>,
+    pub allowed_build_types: Vec<str>,
+    pub require_tlog: bool,
+    pub min_signatures: u64,
+    pub expected_artifact_sha256: str,
+}
+
+@derive(Show, Eq)
+pub enum IntotoError {
+    BadJson { detail: str },
+    MissingField { field: str },
+    InvalidBase64 { field: str },
+    InvalidDigest { detail: str },
+    BadStatementType { got: str },
+    BadPredicateType { got: str },
+    NoSignatures { have: u64, need: u64 },
+    SignatureRejected { keyid: str },
+    BuilderDenied { builder_id: str },
+    BuildTypeDenied { build_type: str },
+    DigestMismatch { subject: str, expected: str, actual: str },
+    MissingTlogEntry,
+    TlogRejected { log_id: str },
+}
+
+pub fn intoto_error_code(e: IntotoError) -> str {
+    match e {
+        .BadJson { .. } => "bad_json"
+        .MissingField { .. } => "missing_field"
+        .InvalidBase64 { .. } => "invalid_base64"
+        .InvalidDigest { .. } => "invalid_digest"
+        .BadStatementType { .. } => "bad_statement_type"
+        .BadPredicateType { .. } => "bad_predicate_type"
+        .NoSignatures { .. } => "insufficient_signatures"
+        .SignatureRejected { .. } => "signature_rejected"
+        .BuilderDenied { .. } => "builder_denied"
+        .BuildTypeDenied { .. } => "build_type_denied"
+        .DigestMismatch { .. } => "digest_mismatch"
+        .MissingTlogEntry => "missing_tlog_entry"
+        .TlogRejected { .. } => "tlog_rejected"
+    }
+}
+
+pub fn intoto_error_detail(e: IntotoError) -> str {
+    match e {
+        .BadJson { detail } => detail.clone()
+        .MissingField { field } => "missing required field: '$field'"
+        .InvalidBase64 { field } => "invalid base64 encoding in '$field'"
+        .InvalidDigest { detail } => detail.clone()
+        .BadStatementType { got } => "unexpected _type '$got' (expected $INTOTO_STATEMENT_V1)"
+        .BadPredicateType { got } => "unexpected predicateType '$got' (expected $SLSA_PROVENANCE_V1)"
+        .NoSignatures { have, need } => "have $have signature(s), policy requires $need"
+        .SignatureRejected { keyid } => "signature rejected for keyid '$keyid'"
+        .BuilderDenied { builder_id } => "builder.id '$builder_id' denied by policy (deny-by-default)"
+        .BuildTypeDenied { build_type } => "buildType '$build_type' denied by policy"
+        .DigestMismatch { subject, expected, actual } => "SHA-256 mismatch for '$subject': expected $expected, got $actual"
+        .MissingTlogEntry => "transparency log entry required by policy"
+        .TlogRejected { log_id } => "transparency log entry rejected for log '$log_id'"
+    }
+}
+
+// ============================================================================
+// Pluggable Algebraic Effect Verifiers (Deny-by-Default)
+// ============================================================================
+
+pub service VerifySigCap {
+    fn verify(key_id: str, pae: [u8], sig_b64: str) -> bool
+    fn mode_label() -> str
+    fn is_cryptographic() -> bool
+}
+
+pub service TransparencyLogCap {
+    fn check_entry(log_id: str, integrated_time: u64, body_sha256: str) -> bool
+    fn mode_label() -> str
+    fn is_cryptographic() -> bool
+}
+
+/// Deny-by-default production-safe stub: rejects every signature until a real crypto layer is provided.
+pub layer DenyAllSigCap: VerifySigCap {
+    fn verify(_key_id: str, _pae: [u8], _sig_b64: str) -> bool { false }
+    fn mode_label() -> str { "deny_all" }
+    fn is_cryptographic() -> bool { true }
+}
+
+pub layer DenyAllLogCap: TransparencyLogCap {
+    fn check_entry(_log_id: str, _integrated_time: u64, _body_sha256: str) -> bool { false }
+    fn mode_label() -> str { "deny_all" }
+    fn is_cryptographic() -> bool { true }
+}
+
+/// NON-CRYPTOGRAPHIC structural signature verifier checking whether base64-decoded
+/// `sig` equals `SHA-256(PAE)`. Explicitly marked `is_cryptographic() = false`.
+pub layer StructuralSigCap: VerifySigCap {
+    fn verify(_key_id: str, pae: [u8], sig_b64: str) -> bool {
+        let decoded = std.enc.base64_decode_vec(sig_b64, .Standard) catch {
+            std.Malformed { .. } => return false
+        }
+        let expected = std.crypto.sha256(pae)
+        let exp_hex = std.enc.hex_32(expected)
+        let got_hex = std.enc.hex_str(decoded.view_of())
+        std.crypto.ct_eq(std.bytes.of_str(exp_hex).view_of(), std.bytes.of_str(got_hex).view_of())
+    }
+    fn mode_label() -> str { "structural_non_cryptographic" }
+    fn is_cryptographic() -> bool { false }
+}
+
+/// NON-CRYPTOGRAPHIC structural transparency-log checker validating non-empty `log_id`,
+/// positive `integrated_time`, and valid 64-hex `body_sha256`.
+pub layer StructuralLogCap: TransparencyLogCap {
+    fn check_entry(log_id: str, integrated_time: u64, body_sha256: str) -> bool {
+        !log_id.is_empty() && integrated_time > 0u64 && is_sha256_hex(body_sha256)
+    }
+    fn mode_label() -> str { "structural_non_cryptographic" }
+    fn is_cryptographic() -> bool { false }
+}
+
+// ============================================================================
+// DSSE v1 Pre-Authentication Encoding (PAE) & Digest Helpers
+// ============================================================================
+
+/// Exact DSSE v1 canonical PAE:
+/// `"DSSEv1 " + dec(len(type)) + " " + type + " " + dec(len(body)) + " " + body`
+pub fn encode_dsse_pae(payload_type: str, body: [u8]) -> Vec<u8> {
+    let type_bytes = std.bytes.of_str(payload_type)
+    let out = std.bytes.Bytes.with_capacity(type_bytes.len() + body.len() + 48u64)
+    out.push_str("DSSEv1 ")
+    out.push_u64(type_bytes.len())
+    out.push_byte(32u8)
+    out.push_bytes(type_bytes.view_of())
+    out.push_byte(32u8)
+    out.push_u64(body.len())
+    out.push_byte(32u8)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn is_sha256_hex(s: str) -> bool {
+    s.len() == 64u64 && std.enc.is_lower_hex(s)
+}
+
+/// Computes the NON-CRYPTOGRAPHIC structural signature tag matching `StructuralSigCap`.
+pub fn structural_sig_b64(payload_type: str, body: [u8]) -> str {
+    let pae = encode_dsse_pae(payload_type, body)
+    let digest = std.crypto.sha256(pae.view_of())
+    let dvec: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 32u64 {
+        dvec.push(digest[i])
+        i += 1u64
+    }
+    std.enc.base64_str(dvec.view_of(), .Standard)
+}
+
+// ============================================================================
+// Parsers (DSSE Envelope, in-toto Statement v1, SLSA v1.0 Provenance)
+// ============================================================================
+
+priv fn validate_root_obj(raw: [u8]) -> std.json.Cursor fails { IntotoError } {
+    let cur = std.json.Cursor.new(raw)
+    let k = cur.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON" } }
+    if k != .Object {
+        fail .BadJson { detail: "expected JSON object" }
+    }
+    let chk = std.json.Cursor.new(raw)
+    chk.skip_value() catch { std.json.Bad { .. } => fail .BadJson { detail: "malformed JSON object" } }
+    if !chk.at_end() {
+        fail .BadJson { detail: "trailing tokens after JSON object" }
+    }
+    cur
+}
+
+pub fn parse_dsse_envelope(raw: [u8]) -> DsseEnvelope fails { IntotoError } {
+    let cur = validate_root_obj(raw)?
+    let payload_type = (cur.opt_str("payloadType") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad payloadType" } }) ?? {
+        fail .MissingField { field: "payloadType" }
+    }
+    let payload_b64 = (cur.opt_str("payload") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad payload" } }) ?? {
+        fail .MissingField { field: "payload" }
+    }
+    let payload_bytes = std.enc.base64_decode_vec(payload_b64, .Standard) catch {
+        std.Malformed { .. } => fail .InvalidBase64 { field: "payload" }
+    }
+    let sigs: Vec<DsseSignature> = []
+    if (cur.opt_field("signatures") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad signatures" } }) is .Some(arr) {
+        let it = arr
+        let idx: u64 = 0u64
+        while idx < 32u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad signature item" } }
+            let .Some(sc) = el else { break }
+            let keyid = (sc.opt_str("keyid") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad keyid" } }) ?? ""
+            let sig_b64 = (sc.opt_str("sig") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad sig" } }) ?? {
+                fail .MissingField { field: "signatures[].sig" }
+            }
+            let _ = std.enc.base64_decode_vec(sig_b64, .Standard) catch {
+                std.Malformed { .. } => fail .InvalidBase64 { field: "signatures[].sig" }
+            }
+            sigs.push(DsseSignature { keyid, sig_b64 })
+            idx += 1u64
+        }
+    }
+    DsseEnvelope { payload_type, payload_b64, payload_bytes, signatures: sigs }
+}
+
+pub fn parse_slsa_statement(raw: [u8]) -> ProvenanceStatement fails { IntotoError } {
+    let cur = validate_root_obj(raw)?
+    let st_type = (cur.opt_str("_type") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad _type" } }) ?? {
+        fail .MissingField { field: "_type" }
+    }
+    if st_type != INTOTO_STATEMENT_V1 {
+        fail .BadStatementType { got: st_type }
+    }
+    let pred_type = (cur.opt_str("predicateType") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad predicateType" } }) ?? {
+        fail .MissingField { field: "predicateType" }
+    }
+    if pred_type != SLSA_PROVENANCE_V1 {
+        fail .BadPredicateType { got: pred_type }
+    }
+
+    let subjects: Vec<Subject> = []
+    if (cur.opt_field("subject") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad subject" } }) is .Some(sarr) {
+        let it = sarr
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad subject elem" } }
+            let .Some(sc) = el else { break }
+            let name = (sc.opt_str("name") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad subject.name" } }) ?? {
+                fail .MissingField { field: "subject[].name" }
+            }
+            let dcur = (sc.opt_field("digest") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad subject.digest" } }) ?? {
+                fail .MissingField { field: "subject[].digest" }
+            }
+            let sha = (dcur.opt_str("sha256") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad sha256" } }) ?? {
+                fail .MissingField { field: "subject[].digest.sha256" }
+            }
+            if !is_sha256_hex(sha) {
+                fail .InvalidDigest { detail: "subject '$name' sha256 must be 64 lowercase hex chars" }
+            }
+            subjects.push(Subject { name, sha256: sha })
+            i += 1u64
+        }
+    }
+
+    let build_type = ""
+    let builder_id = ""
+    let invocation_id = ""
+    let deps: Vec<DependencyRef> = []
+    if (cur.opt_field("predicate") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad predicate" } }) is .Some(pred) {
+        if (pred.opt_field("buildDefinition") catch { std.json.Bad { .. } => .None }) is .Some(bd) {
+            build_type = (bd.opt_str("buildType") catch { std.json.Bad { .. } => .None }) ?? ""
+            if (bd.opt_field("resolvedDependencies") catch { std.json.Bad { .. } => .None }) is .Some(darr) {
+                let dit = darr
+                let di: u64 = 0u64
+                while di < 64u64 {
+                    let del = dit.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(dc) = del else { break }
+                    let uri = (dc.opt_str("uri") catch { std.json.Bad { .. } => .None }) ?? ""
+                    let dsha = if (dc.opt_field("digest") catch { std.json.Bad { .. } => .None }) is .Some(dd) {
+                        (dd.opt_str("sha256") catch { std.json.Bad { .. } => .None }) ?? ""
+                    } else { "" }
+                    if !dsha.is_empty() && !is_sha256_hex(dsha) {
+                        fail .InvalidDigest { detail: "resolvedDependency '$uri' sha256 must be 64 lowercase hex chars" }
+                    }
+                    deps.push(DependencyRef { uri, sha256: dsha })
+                    di += 1u64
+                }
+            }
+        }
+        if (pred.opt_field("runDetails") catch { std.json.Bad { .. } => .None }) is .Some(rd) {
+            if (rd.opt_field("builder") catch { std.json.Bad { .. } => .None }) is .Some(bl) {
+                builder_id = (bl.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
+            }
+            if (rd.opt_field("metadata") catch { std.json.Bad { .. } => .None }) is .Some(md) {
+                invocation_id = (md.opt_str("invocationId") catch { std.json.Bad { .. } => .None }) ?? ""
+            }
+        }
+    }
+
+    ProvenanceStatement {
+        statement_type: st_type,
+        predicate_type: pred_type,
+        build_type,
+        builder_id,
+        invocation_id,
+        subjects,
+        resolved_deps: deps,
+    }
+}
+
+priv fn str_in_list(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Evaluates DSSE signatures, SLSA v1.0 provenance policy, subject SHA-256 matching,
+/// and transparency log inclusion strictly deny-by-default.
+pub fn evaluate_bundle_policy(
+    env: DsseEnvelope,
+    stmt: ProvenanceStatement,
+    tlog_entries: [TlogEntry],
+    policy: PolicyConfig,
+) -> u64 needs { VerifySigCap, TransparencyLogCap } fails { IntotoError } {
+    let need_sigs = if policy.min_signatures == 0u64 { 1u64 } else { policy.min_signatures }
+    if env.signatures.len() < need_sigs {
+        fail .NoSignatures { have: env.signatures.len(), need: need_sigs }
+    }
+    let pae = encode_dsse_pae(env.payload_type, env.payload_bytes.view_of())
+    let verified_sigs: u64 = 0u64
+    let seen_keyids: Vec<str> = []
+    let seen_sigs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < env.signatures.len() {
+        let s = env.signatures[i]
+        if VerifySigCap.verify(s.keyid, pae.view_of(), s.sig_b64) {
+            let is_dup = if !s.keyid.is_empty() {
+                str_in_list(seen_keyids.view_of(), s.keyid)
+            } else {
+                str_in_list(seen_sigs.view_of(), s.sig_b64)
+            }
+            if !is_dup {
+                if !s.keyid.is_empty() {
+                    seen_keyids.push(s.keyid.clone())
+                } else {
+                    seen_sigs.push(s.sig_b64.clone())
+                }
+                verified_sigs += 1u64
+            }
+        } else {
+            fail .SignatureRejected { keyid: s.keyid.clone() }
+        }
+        i += 1u64
+    }
+    if verified_sigs < need_sigs {
+        fail .NoSignatures { have: verified_sigs, need: need_sigs }
+    }
+
+    // Deny-by-default builder & buildType allowlists
+    if policy.allowed_builders.len() == 0u64 || !str_in_list(policy.allowed_builders.view_of(), stmt.builder_id) {
+        fail .BuilderDenied { builder_id: stmt.builder_id.clone() }
+    }
+    if policy.allowed_build_types.len() == 0u64 || !str_in_list(policy.allowed_build_types.view_of(), stmt.build_type) {
+        fail .BuildTypeDenied { build_type: stmt.build_type.clone() }
+    }
+
+    // Artifact SHA-256 matching (constant-time compare)
+    if !policy.expected_artifact_sha256.is_empty() {
+        if stmt.subjects.len() == 0u64 {
+            fail .MissingField { field: "subject" }
+        }
+        let matched = false
+        let si: u64 = 0u64
+        while si < stmt.subjects.len() {
+            let sub_sha = stmt.subjects[si].sha256
+            if std.crypto.ct_eq(std.bytes.of_str(sub_sha).view_of(), std.bytes.of_str(policy.expected_artifact_sha256).view_of()) {
+                matched = true
+                break
+            }
+            si += 1u64
+        }
+        if !matched {
+            fail .DigestMismatch {
+                subject: stmt.subjects[0u64].name.clone(),
+                expected: policy.expected_artifact_sha256.clone(),
+                actual: stmt.subjects[0u64].sha256.clone(),
+            }
+        }
+    }
+
+    if policy.require_tlog {
+        if tlog_entries.len() == 0u64 {
+            fail .MissingTlogEntry
+        }
+        let ti: u64 = 0u64
+        while ti < tlog_entries.len() {
+            let entry = tlog_entries[ti]
+            if !TransparencyLogCap.check_entry(entry.log_id, entry.integrated_time, entry.body_sha256) {
+                fail .TlogRejected { log_id: entry.log_id.clone() }
+            }
+            ti += 1u64
+        }
+    }
+    verified_sigs
+}
+
+// ============================================================================
+// JSON Entrypoint (CLI / WASM)
+// ============================================================================
+
+priv fn read_str_list(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (c.opt_field(key) catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+        let it = arr
+        let i: u64 = 0u64
+        while i < 32u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = el else { break }
+            if (try ec.as_str()) is .Ok(s) {
+                out.push(s)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn write_intoto_verdict(
+    ok: bool,
+    pae_len: u64,
+    builder_id: str,
+    build_type: str,
+    artifact_sha256: str,
+    sigs_verified: u64,
+    verifier_mode: str,
+    crypto: bool,
+    err_code: str,
+    err_detail: str,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"protocol\":\"dsse-intoto-slsa-v1\",\"verified\":")
+    out.push_str(if ok { "true" } else { "false" })
+    out.push_str(",\"paeLength\":")
+    out.push_u64(pae_len)
+    out.push_str(",\"builderId\":")
+    std.json.push_str(mut out, builder_id)
+    out.push_str(",\"buildType\":")
+    std.json.push_str(mut out, build_type)
+    out.push_str(",\"artifactSha256\":")
+    std.json.push_str(mut out, artifact_sha256)
+    out.push_str(",\"signaturesVerified\":")
+    out.push_u64(sigs_verified)
+    out.push_str(",\"verifierMode\":")
+    std.json.push_str(mut out, verifier_mode)
+    out.push_str(",\"cryptographicVerification\":")
+    out.push_str(if crypto { "true" } else { "false" })
+    out.push_str(",\"warning\":\"Structural evaluator only; supply audited crypto layers over VerifySigCap/TransparencyLogCap in production.\"")
+    if err_code.is_empty() {
+        out.push_str(",\"error\":null}")
+    } else {
+        out.push_str(",\"error\":{\"code\":")
+        std.json.push_str(mut out, err_code)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, err_detail)
+        out.push_str("}}")
+    }
+}
+
+/// JSON entrypoint accepting:
+/// `{"dsseEnvelope":{...},"tlogEntries":[...],"artifactText":"...","policy":{"allowedBuilders":[...],"allowedBuildTypes":[...],"requireTlog":true,"minSignatures":1},"denyByDefault":false}`.
+pub fn intoto_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let cur = try { validate_root_obj(input)? } catch {
+        e => {
+            write_intoto_verdict(false, 0u64, "", "", "", 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            return
+        }
+    }
+    let env_cur_opt = cur.opt_field("dsseEnvelope") catch { std.json.Bad { .. } => .None }
+    let env_raw = if env_cur_opt is .Some(ec) {
+        ec.raw() catch { std.json.Bad { .. } => input }
+    } else {
+        input
+    }
+    let env = try { parse_dsse_envelope(env_raw)? } catch {
+        e => {
+            write_intoto_verdict(false, 0u64, "", "", "", 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            return
+        }
+    }
+    let pae_len = encode_dsse_pae(env.payload_type, env.payload_bytes.view_of()).len()
+    let stmt = try { parse_slsa_statement(env.payload_bytes.view_of())? } catch {
+        e => {
+            write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, intoto_error_code(e), intoto_error_detail(e), mut out)
+            return
+        }
+    }
+    let artifact_sha = if (cur.opt_str("artifactText") catch { std.json.Bad { .. } => .None }) is .Some(atxt) {
+        sha256_hex(std.bytes.of_str(atxt).view_of())
+    } else {
+        ""
+    }
+    let deny_mode: bool = match (try cur.opt_field("denyByDefault")) {
+        .Ok(.Some(fc)) => match (try fc.as_bool()) {
+            .Ok(b) => b
+            .Err(_) => {
+                write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, "bad_json", "denyByDefault must be boolean", mut out)
+                return
+            }
+        }
+        .Ok(.None) => false
+        .Err(_) => {
+            write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, "bad_json", "invalid denyByDefault field", mut out)
+            return
+        }
+    }
+    let allowed_builders: Vec<str> = []
+    let allowed_types: Vec<str> = []
+    let require_tlog = true
+    let min_sigs: u64 = 1u64
+    if (cur.opt_field("policy") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+        allowed_builders = read_str_list(pc, "allowedBuilders")
+        allowed_types = read_str_list(pc, "allowedBuildTypes")
+        match (try pc.opt_field("requireTlog")) {
+            .Ok(.Some(rc)) => match (try rc.as_bool()) {
+                .Ok(b) => { require_tlog = b }
+                .Err(_) => {
+                    write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, "bad_json", "policy.requireTlog must be boolean", mut out)
+                    return
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, "bad_json", "invalid policy.requireTlog", mut out)
+                return
+            }
+        }
+        match (try pc.opt_u64("minSignatures")) {
+            .Ok(.Some(ms)) => { min_sigs = ms }
+            .Ok(.None) => {}
+            .Err(_) => {
+                write_intoto_verdict(false, pae_len, "", "", "", 0u64, "structural_non_cryptographic", false, "bad_json", "policy.minSignatures must be unsigned integer", mut out)
+                return
+            }
+        }
+    }
+    let tlog: Vec<TlogEntry> = []
+    if (cur.opt_field("tlogEntries") catch { std.json.Bad { .. } => .None }) is .Some(tarr) {
+        let it = tarr
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let el = it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(tc) = el else { break }
+            let lid = (tc.opt_str("logId") catch { std.json.Bad { .. } => .None }) ?? ""
+            let ts = tc.u64_or("integratedTime", 0u64) catch { std.json.Bad { .. } => 0u64 }
+            let bsha = (tc.opt_str("bodySha256") catch { std.json.Bad { .. } => .None }) ?? ""
+            tlog.push(TlogEntry { log_id: lid, integrated_time: ts, body_sha256: bsha })
+            i += 1u64
+        }
+    }
+    let pol = PolicyConfig {
+        allowed_builders,
+        allowed_build_types: allowed_types,
+        require_tlog,
+        min_signatures: min_sigs,
+        expected_artifact_sha256: artifact_sha.clone(),
+    }
+    if deny_mode {
+        provide { DenyAllSigCap, DenyAllLogCap } {
+            let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), pol)
+            match v {
+                .Ok(ns) => write_intoto_verdict(true, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, ns, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
+                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, 0u64, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), intoto_error_code(e), intoto_error_detail(e), mut out)
+            }
+        }
+    } else {
+        provide { StructuralSigCap, StructuralLogCap } {
+            let v = try evaluate_bundle_policy(env, stmt, tlog.view_of(), pol)
+            match v {
+                .Ok(ns) => write_intoto_verdict(true, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, ns, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), "", "", mut out)
+                .Err(e) => write_intoto_verdict(false, pae_len, stmt.builder_id, stmt.build_type, artifact_sha, 0u64, VerifySigCap.mode_label(), VerifySigCap.is_cryptographic(), intoto_error_code(e), intoto_error_detail(e), mut out)
+            }
+        }
+    }
+}
+
+pub fn intoto_verify_json(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    intoto_verify_bytes_into(input, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

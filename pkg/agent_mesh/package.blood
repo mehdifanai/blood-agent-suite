@@ -1,0 +1,11 @@
+Package {
+    name: "blood_agent_mesh"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "blood_dap", source: .Path { path: "../dap" }, caps: [] }
+        Dep { name: "blood_agui", source: .Path { path: "../agui" }, caps: [] }
+        Dep { name: "blood_ucan", source: .Path { path: "../ucan" }, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,106 @@
+namespace blood_agent_mesh
+
+test "mesh_bridges_acp_a2a_agui_dap" {
+    let acp_to_a2a = "{\"from\":\"acp\",\"to\":\"a2a\",\"traceId\":\"t-1\",\"hops\":0,\"maxHops\":6,\"budget\":50,\"cost\":5,\"currentNode\":\"router-1\",\"visited\":[],\"grantedCap\":\"fs:read:/repo/**\",\"requiredCap\":\"fs:read:/repo/src/main.blood\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"prompt\":[{\"type\":\"text\",\"text\":\"inspect code\"}]}}}"
+    let r1 = agent_mesh_route_json(acp_to_a2a)
+    assert r1.contains("\"ok\":true")
+    assert r1.contains("\"hopsAfter\":1")
+    assert r1.contains("\"budgetAfter\":45")
+    assert r1.contains("message/send")
+
+    let agui_to_dap = "{\"from\":\"agui\",\"to\":\"dap\",\"traceId\":\"t-2\",\"hops\":1,\"maxHops\":6,\"budget\":40,\"cost\":2,\"currentNode\":\"dbg\",\"visited\":[\"gw\"],\"payload\":{\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":\"m1\",\"delta\":\"count + 1\"}}"
+    let r2 = agent_mesh_route_json(agui_to_dap)
+    assert r2.contains("\"ok\":true")
+    assert r2.contains("Content-Length:")
+    assert r2.contains("evaluate")
+
+    let dap_to_acp = "{\"from\":\"dap\",\"to\":\"acp\",\"traceId\":\"t-3\",\"hops\":0,\"maxHops\":6,\"budget\":20,\"cost\":3,\"currentNode\":\"dap-gw\",\"visited\":[],\"payload\":\"Content-Length: 86\\r\\n\\r\\n{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"evaluate\\\",\\\"arguments\\\":{\\\"expression\\\":\\\"count + 1\\\"}}\"}"
+    let r3 = agent_mesh_route_json(dap_to_acp)
+    assert r3.contains("\"ok\":true")
+    assert r3.contains("session/prompt")
+    assert r3.contains("count + 1")
+
+    let a2a_to_agui = "{\"from\":\"a2a\",\"to\":\"agui\",\"traceId\":\"t-4\",\"hops\":0,\"maxHops\":4,\"budget\":10,\"cost\":1,\"currentNode\":\"a2a-1\",\"visited\":[],\"payload\":{\"jsonrpc\":\"2.0\",\"id\":\"a9\",\"method\":\"message/send\",\"params\":{\"message\":{\"parts\":[{\"kind\":\"text\",\"text\":\"hello mesh\"}]}}}}"
+    let r4 = agent_mesh_route_json(a2a_to_agui)
+    assert r4.contains("\"ok\":true")
+    assert r4.contains("TEXT_MESSAGE_CONTENT")
+    assert r4.contains("hello mesh")
+}
+
+test "mesh_rejects_hop_overflow_cycle_budget_and_escalation" {
+    let hop_bad = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"hops\":6,\"maxHops\":6,\"payload\":{}}")
+    assert hop_bad.contains("hop_limit_exceeded")
+
+    let cyc_bad = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"n1\",\"visited\":[\"n0\",\"n1\"],\"payload\":{}}")
+    assert cyc_bad.contains("cycle_detected")
+
+    let bud_bad = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"budget\":3,\"cost\":5,\"payload\":{}}")
+    assert bud_bad.contains("budget_exhausted")
+
+    let cap_bad = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"agui\",\"grantedCap\":\"fs:read:/repo/src/*.blood\",\"requiredCap\":\"fs:write:/repo/src/lib.blood\",\"payload\":{}}")
+    assert cap_bad.contains("capability_escalation")
+}
+
+test "verify_property_mesh_hop_and_budget_termination" {
+    verify.property(.{ seed: 202661u64, trials: 150u64, name: "mesh_loop_guard_termination" }) { mut t =>
+        let max_hops = 1u64 + t.pick(12u64)
+        let budget = 10u64 + t.pick(80u64)
+        let cost = 1u64 + t.pick(8u64)
+        let hops: u64 = 0u64
+        let rem = budget
+        let visited: Vec<str> = []
+        let ok = true
+        let steps: u64 = 0u64
+        while steps < 20u64 {
+            let env = MeshEnvelope {
+                source_protocol: .Acp,
+                target_protocol: .A2a,
+                message_id: "m",
+                trace_id: "tr",
+                kind: "message",
+                text: "ping",
+                tool_name: "session/prompt",
+                hops,
+                max_hops,
+                budget_remaining: rem,
+                cost,
+                current_node: "node-$steps",
+                visited,
+                granted_cap: "fs:read:/repo/**",
+                required_cap: "fs:read:/repo/src/a.blood",
+            }
+            let r = try route_envelope(env)
+            match r {
+                .Ok(rr) => {
+                    if rr.budget_after >= rem || rr.hops_after != hops + 1u64 {
+                        ok = false
+                        break
+                    }
+                    hops = rr.hops_after
+                    rem = rr.budget_after
+                    visited = rr.visited_after
+                }
+                .Err(_) => break
+            }
+            steps += 1u64
+        }
+        ok && hops <= max_hops && rem <= budget
+    }
+}
+
+test "mesh_pretty_printed_agui_dap_ws_and_bad_hop_type" {
+    let pretty_agui = "{\n  \"from\": \"agui\",\n  \"to\": \"dap\",\n  \"hops\": 1,\n  \"maxHops\": 6,\n  \"budget\": 40,\n  \"cost\": 2,\n  \"payload\": {\n    \"type\": \"TEXT_MESSAGE_CONTENT\",\n    \"messageId\": \"m1\",\n    \"delta\": \"count + 1\"\n  }\n}"
+    let r1 = agent_mesh_route_json(pretty_agui)
+    assert r1.contains("\"ok\":true")
+    assert r1.contains("Content-Length:")
+    assert r1.contains("count + 1")
+
+    let dap_ws = "{\"from\":\"dap\",\"to\":\"acp\",\"payload\":\"  {\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"evaluate\\\",\\\"arguments\\\":{\\\"expression\\\":\\\"x\\\"}}\"}"
+    let r2 = agent_mesh_route_json(dap_ws)
+    assert r2.contains("\"ok\":true")
+    assert r2.contains("session/prompt")
+
+    let bad_hops = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"hops\":\"99\",\"maxHops\":2,\"budget\":10,\"cost\":1,\"payload\":{}}")
+    assert bad_hops.contains("\"ok\":false")
+    assert bad_hops.contains("bad_payload")
+}
