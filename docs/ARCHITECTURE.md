@@ -1,4 +1,4 @@
-# Architecture (`blood-agent-suite` v0.1.0)
+# Architecture (`blood-agent-suite` v0.2.0)
 
 `blood-agent-suite` is a multi-package Blood `v0.0.28` workspace isolating six pure-Blood protocol, capability, statechart, and supply-chain libraries from all host I/O and WebAssembly host imports.
 
@@ -26,8 +26,8 @@
 
 - **`blood_dap`**: `ProcessCap`, `BreakpointCap`, `MemoryReadCap`, `EvalCap` enforce least-privilege adapter execution with built-in `Mock*Cap` and fail-closed `Denied*Cap` layers.
 - **`blood_agui`**: `ToolApprovalCap` (`AllowAllToolCap`, `DenyAllToolCap`, `AllowListToolCap`) and `StatePatchCap` (`AllowAllPatchCap`, `ReadOnlyPatchCap`, `PrefixAllowPatchCap`) guard tool calls and JSON Patch paths.
-- **`blood_ucan`**: `pub linear struct DelegationPermit` prevents permit reuse or silent dropping at compile time; `VerifySigCap` decouples structural checks (`StructuralSigCap`, explicitly `is_cryptographic() = false`) from caller-supplied Ed25519/WebCrypto verifiers (`DenyAllSigCap` fails closed).
-- **`blood_intoto`**: `VerifySigCap` and `TransparencyLogCap` default to fail-closed deny-by-default semantics unless callers bind concrete layers. Real artifact digests use `std.crypto.sha256` and constant-time `std.crypto.ct_eq`.
+- **`blood_ucan`**: `pub linear struct DelegationPermit` prevents permit reuse or silent dropping at compile time; `VerifySigCap` supports pure-Blood RFC 8032 `Ed25519SigCap(trusted_keys)` (`sigMode: "ed25519"`, backed by Blood `v0.0.28` `std.crypto`, zero FFI, `caps: []`, upstream pre-alpha/unaudited), requires `trustedRoots` (enforcing `chain[0].iss` with `untrusted_root`), rejects `trustedKeys`/`trustedRoots` outside `ed25519` mode, emits `rootIssuer`/`leafAudience`/`effectiveCaps` on success, and treats `did:key:` names as opaque labels (no multibase decoding). `ed25519_sign_token` is a raw-seed test/demo helper only. Default `StructuralSigCap` (`is_cryptographic() = false`) and `DenyAllSigCap` remain non-cryptographic.
+- **`blood_intoto`**: `VerifySigCap` supports pure-Blood RFC 8032 `Ed25519SigCap(trusted_keys)` (`sigMode: "ed25519"`, `std.crypto`, upstream pre-alpha/unaudited, strict canonical 88-char standard base64, resolved-pubkey deduplication via `signer_identity`), rejects `trustedKeys` outside `ed25519` mode, `StructuralSigCap` (default), and `DenyAllSigCap`. `ed25519_sign_dsse_b64` is a raw-seed test/demo helper only. `TransparencyLogCap` remains structural-only (`StructuralLogCap`) or fail-closed (`DenyAllLogCap`) — not cryptographic Rekor/CT verification. Real artifact digests use `std.crypto.sha256` and constant-time `std.crypto.ct_eq`.
 
 ## 4. Freestanding WASM C-ABI (`wasm/wasm_bridge.blood`)
 

@@ -68,12 +68,47 @@ const PACKAGES = {
   },
   ucan: {
     exportName: "ucan_verify_chain",
-    summary: "UCAN v1 / Biscuit-style attenuated capability tokens with linear struct DelegationPermit, traversal rejection, TTL bounds, and non-cryptographic structural verifier caveat.",
+    summary: "UCAN v1 / Biscuit-style attenuated capability tokens with linear struct DelegationPermit, traversal rejection, TTL bounds, and pure-Blood Ed25519SigCap (std.crypto, zero FFI, upstream pre-alpha/unaudited). Default StructuralSigCap remains non-cryptographic.",
     okField: "valid",
     presets: [
       {
+        id: "ed25519",
+        label: "Ed25519 Verified (RFC 8032)",
+        payload: {
+          now: 200,
+          sigMode: "ed25519",
+          trustedKeys: {
+            "did:key:demo-root": "117bc3498e3ae288b4d783bfcd1e7553880eaa49b935668743307051be59da48",
+            "did:key:demo-agent-a": "0ef27f167430a788a72efaf03c43ec03a1b6d26b76974dbad395ad41433a20ea",
+          },
+          trustedRoots: ["did:key:demo-root"],
+          chain: [
+            {
+              version: "1.0.0",
+              iss: "did:key:demo-root",
+              aud: "did:key:demo-agent-a",
+              nbf: 100,
+              exp: 500,
+              nonce: "ed-n1",
+              caps: ["fs:read:/repo/**"],
+              sig: "ed25519:4452a6eeea88771abd06eaee0bb022b6a9e9dca611cb85f450b9dd9256e45cac079d9016cf7c04913825db8f307e5cda9980d6f4ec23154d7b55f5b26ef7db0a",
+            },
+            {
+              version: "1.0.0",
+              iss: "did:key:demo-agent-a",
+              aud: "did:key:demo-agent-b",
+              nbf: 150,
+              exp: 400,
+              nonce: "ed-n2",
+              caps: ["fs:read:/repo/src/*.blood"],
+              sig: "ed25519-b64:USUXBeb0bnSSJulXcRsnQFBM8vcUTAqPvFbZDUoD+ol/ChFYqTCQ9/0d5svwp3wGwjNUfexYPhIErFDGfrO7CQ==",
+            },
+          ],
+        },
+      },
+      {
         id: "valid",
-        label: "Valid 2-Hop Chain",
+        label: "Structural 2-Hop Chain",
         payload: {
           now: 200,
           autoTag: true,
@@ -172,10 +207,44 @@ const PACKAGES = {
   },
   intoto: {
     exportName: "intoto_verify",
-    summary: "DSSE v1 canonical PAE, in-toto Statement v1, SLSA v1.0 SHA-256 provenance matching, and deny-by-default Sigstore Bundle structural policy evaluator.",
+    summary: "DSSE v1 canonical PAE, in-toto Statement v1, SLSA v1.0 SHA-256 provenance matching, and pure-Blood Ed25519SigCap (std.crypto, zero FFI, upstream pre-alpha/unaudited). TransparencyLogCap (StructuralLogCap) remains structural-only.",
     okField: "verified",
     presets: [
-      { id: "valid", label: "Valid Bundle (Live SHA-256)", dynamic: "valid" },
+      {
+        id: "ed25519",
+        label: "Ed25519 Verified (RFC 8032)",
+        payload: {
+          sigMode: "ed25519",
+          trustedKeys: {
+            "demo-ci-ed25519": "54735a02966cc4d04175493f107876c41a2dfe31f20829eba6fff4fe3f3ddf49",
+          },
+          dsseEnvelope: {
+            payloadType: "application/vnd.in-toto+json",
+            payload: "eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJuYW1lIjoiYmxvb2RfYWdlbnRfc3VpdGUud2FzbSIsImRpZ2VzdCI6eyJzaGEyNTYiOiJiMDhmYTI3YzllNTQzNTY2ODI4MTkxY2NmZTc3YmNkNmY4Zjg2MzA3ZTNjNGJkNjM5NmJiZmQ4Y2E3MWM5YTMzIn19XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vc2xzYS5kZXYvcHJvdmVuYW5jZS92MSIsInByZWRpY2F0ZSI6eyJidWlsZERlZmluaXRpb24iOnsiYnVpbGRUeXBlIjoiaHR0cHM6Ly9zbHNhLmRldi9ibG9vZC9idWlsZC92MSIsInJlc29sdmVkRGVwZW5kZW5jaWVzIjpbXX0sInJ1bkRldGFpbHMiOnsiYnVpbGRlciI6eyJpZCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9hY3Rpb25zL3J1bm5lciJ9LCJtZXRhZGF0YSI6eyJpbnZvY2F0aW9uSWQiOiJkZW1vLWVkMjU1MTktMSJ9fX19",
+            signatures: [
+              {
+                keyid: "demo-ci-ed25519",
+                sig: "5n9hHJTKncHCefT2UEEfC8nvXpzqpKrPKQuyTRaIyxj3vYBdIa9THTqUn5b94V8p4wHZzkYjJF7i+0WJo/9nBw==",
+              },
+            ],
+          },
+          tlogEntries: [
+            {
+              logId: "rekor-demo-structural",
+              integratedTime: 1700000000,
+              bodySha256: "b08fa27c9e543566828191ccfe77bcd6f8f86307e3c4bd6396bbfd8ca71c9a33",
+            },
+          ],
+          artifactText: "blood-agent-suite-wasm-sample",
+          policy: {
+            allowedBuilders: ["https://github.com/actions/runner"],
+            allowedBuildTypes: ["https://slsa.dev/blood/build/v1"],
+            requireTlog: true,
+            minSignatures: 1,
+          },
+        },
+      },
+      { id: "valid", label: "Structural Bundle (SHA-256)", dynamic: "valid" },
       { id: "tampered", label: "Tampered Digest (Blocked)", dynamic: "tampered" },
       { id: "deny", label: "Deny-by-Default Empty Policy", dynamic: "deny" },
     ],

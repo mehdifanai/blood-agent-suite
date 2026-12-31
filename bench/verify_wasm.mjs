@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const wasmPath = path.resolve(process.argv[2] || ".blood-db/blood_agent_suite.wasm");
@@ -202,8 +203,120 @@ const meshCycle = callExport("agent_mesh_route", {
   payload: {},
 });
 
+// 7. v0.2.0 Pure-Blood Ed25519 verification via node:crypto keygen/sign (zero host imports)
+const edUcanRoot = crypto.generateKeyPairSync("ed25519");
+const edUcanA = crypto.generateKeyPairSync("ed25519");
+const edIntoto = crypto.generateKeyPairSync("ed25519");
+const edPubHex = (pair) => pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+function canonicalUcanPayload(tok) {
+  const parts = [`UCANv1 ${Buffer.byteLength(tok.version)}:${tok.version} ${Buffer.byteLength(tok.iss)}:${tok.iss} ${Buffer.byteLength(tok.aud)}:${tok.aud} ${tok.nbf}..${tok.exp} ${Buffer.byteLength(tok.nonce)}:${tok.nonce} `];
+  for (const c of tok.caps) {
+    const [scheme, action, ...rest] = c.split(":");
+    const resource = rest.join(":");
+    parts.push(`${Buffer.byteLength(scheme)}:${scheme}/${Buffer.byteLength(action)}:${action}/${Buffer.byteLength(resource)}:${resource},`);
+  }
+  return Buffer.from(parts.join(""), "utf8");
+}
+const edTok1 = { version: "1.0.0", iss: "did:key:ed-root", aud: "did:key:ed-a", nbf: 100, exp: 500, nonce: "e1", caps: ["fs:read:/repo/**"] };
+edTok1.sig = `ed25519:${crypto.sign(null, canonicalUcanPayload(edTok1), edUcanRoot.privateKey).toString("hex")}`;
+const edTok2 = { version: "1.0.0", iss: "did:key:ed-a", aud: "did:key:ed-b", nbf: 150, exp: 400, nonce: "e2", caps: ["fs:read:/repo/src/*.blood"] };
+edTok2.sig = `ed25519-b64:${crypto.sign(null, canonicalUcanPayload(edTok2), edUcanA.privateKey).toString("base64")}`;
+const edTrustedUcan = { "did:key:ed-root": edPubHex(edUcanRoot), "did:key:ed-a": edPubHex(edUcanA) };
+const edRootsUcan = ["did:key:ed-root"];
+const ucanEdOk = callExport("ucan_verify_chain", { now: 200, sigMode: "ed25519", trustedKeys: edTrustedUcan, trustedRoots: edRootsUcan, chain: [edTok1, edTok2] }, 16);
+const ucanEdTampered = callExport("ucan_verify_chain", {
+  now: 200,
+  sigMode: "ed25519",
+  trustedKeys: edTrustedUcan,
+  trustedRoots: edRootsUcan,
+  chain: [edTok1, { ...edTok2, caps: ["fs:read:/repo/src/other.blood"] }],
+});
+const ucanEdAutoIgnored = callExport("ucan_verify_chain", {
+  now: 200,
+  autoTag: true,
+  sigMode: "ed25519",
+  trustedKeys: edTrustedUcan,
+  trustedRoots: edRootsUcan,
+  chain: [{ version: "1.0.0", iss: "did:key:ed-root", aud: "did:key:ed-a", nbf: 100, exp: 500, nonce: "e1", caps: ["fs:read:/repo/**"] }],
+});
+const forgedRootTok = { version: "1.0.0", iss: "did:key:ed-a", aud: "did:key:ed-b", nbf: 100, exp: 500, nonce: "forged", caps: ["fs:write:/**"] };
+forgedRootTok.sig = `ed25519:${crypto.sign(null, canonicalUcanPayload(forgedRootTok), edUcanA.privateKey).toString("hex")}`;
+const ucanEdDelegateRoot = callExport("ucan_verify_chain", {
+  now: 200,
+  sigMode: "ed25519",
+  trustedKeys: edTrustedUcan,
+  trustedRoots: edRootsUcan,
+  chain: [forgedRootTok],
+});
+
+// Load and execute the live Studio Ed25519 presets embedded in docs/app.js
+const appJsPath = fileURLToPath(new URL("../docs/app.js", import.meta.url));
+const appJsSrc = fs.readFileSync(appJsPath, "utf8");
+const pkgStart = appJsSrc.indexOf("const PACKAGES = ");
+const pkgEnd = appJsSrc.indexOf("\nlet wasmModule = ");
+if (pkgStart < 0 || pkgEnd < 0) throw new Error("Could not locate PACKAGES in docs/app.js");
+const studioPackages = new Function(`${appJsSrc.slice(pkgStart, pkgEnd)}\nreturn PACKAGES;`)();
+const studioUcanEd = callExport("ucan_verify_chain", studioPackages.ucan.presets.find((p) => p.id === "ed25519").payload);
+const studioIntotoEd = callExport("intoto_verify", studioPackages.intoto.presets.find((p) => p.id === "ed25519").payload);
+
+const edIntotoSig = crypto.sign(null, pae, edIntoto.privateKey).toString("base64");
+const intotoEdKeys = { "ci-ed25519": edPubHex(edIntoto) };
+const intotoEdOk = callExport("intoto_verify", {
+  sigMode: "ed25519",
+  trustedKeys: intotoEdKeys,
+  dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }] },
+  tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }],
+  artifactText: artifact,
+  policy: {
+    allowedBuilders: ["https://github.com/actions/runner"],
+    allowedBuildTypes: ["https://slsa.dev/blood/build/v1"],
+    requireTlog: true,
+    minSignatures: 1,
+  },
+}, 16);
+const intotoEdTampered = callExport("intoto_verify", {
+  sigMode: "ed25519",
+  trustedKeys: intotoEdKeys,
+  dsseEnvelope: {
+    payloadType: ptype,
+    payload: Buffer.from(stmt.replace("ci-1", "ci-2"), "utf8").toString("base64"),
+    signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }],
+  },
+  tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }],
+  artifactText: artifact,
+  policy: {
+    allowedBuilders: ["https://github.com/actions/runner"],
+    allowedBuildTypes: ["https://slsa.dev/blood/build/v1"],
+    requireTlog: true,
+    minSignatures: 1,
+  },
+});
+const intotoEdWrongKey = callExport("intoto_verify", {
+  sigMode: "ed25519",
+  trustedKeys: { "ci-ed25519": edPubHex(edUcanRoot) },
+  dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }] },
+  tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }],
+  artifactText: artifact,
+  policy: {
+    allowedBuilders: ["https://github.com/actions/runner"],
+    allowedBuildTypes: ["https://slsa.dev/blood/build/v1"],
+    requireTlog: true,
+    minSignatures: 1,
+  },
+});
+
 const checks = [
   ["zero_host_imports", imports.length === 0],
+  ["ucan_ed25519_2hop_valid", ucanEdOk.resized && ucanEdOk.data.valid === true && ucanEdOk.data.cryptographicVerification === true && ucanEdOk.data.verifierMode === "ed25519_std_crypto_unaudited" && ucanEdOk.data.rootIssuer === "did:key:ed-root" && ucanEdOk.data.leafAudience === "did:key:ed-b" && JSON.stringify(ucanEdOk.data.effectiveCaps) === JSON.stringify(["fs:read:/repo/src/*.blood"])],
+  ["ucan_ed25519_tampered_rejected", ucanEdTampered.data.valid === false && ucanEdTampered.data.error?.code === "signature_rejected" && ucanEdTampered.data.cryptographicVerification === false && !ucanEdTampered.data.warning?.includes("verified via")],
+  ["ucan_ed25519_delegate_as_root_rejected", ucanEdDelegateRoot.data.valid === false && ucanEdDelegateRoot.data.error?.code === "untrusted_root" && ucanEdDelegateRoot.data.cryptographicVerification === false && ucanEdDelegateRoot.data.rootIssuer === ""],
+  ["ucan_ed25519_autotag_ignored", ucanEdAutoIgnored.data.valid === false && ucanEdAutoIgnored.data.error?.code === "signature_rejected" && ucanEdAutoIgnored.data.cryptographicVerification === false],
+  ["ucan_ed25519_conflict_missing_and_downgrade", callExport("ucan_verify_chain", { now: 200, denySignatures: true, sigMode: "ed25519", trustedKeys: edTrustedUcan, trustedRoots: edRootsUcan, chain: [edTok1] }).data.error?.code === "bad_json" && callExport("ucan_verify_chain", { now: 200, sigMode: "ed25519", trustedRoots: edRootsUcan, chain: [edTok1] }).data.error?.code === "bad_json" && callExport("ucan_verify_chain", { now: 200, sigMode: "ed25519", trustedKeys: edTrustedUcan, chain: [edTok1] }).data.error?.code === "bad_json" && callExport("ucan_verify_chain", { now: 200, trustedKeys: edTrustedUcan, chain: [edTok1] }).data.error?.code === "bad_json" && callExport("ucan_verify_chain", { now: 200, sigMode: "ed25519", trustedKeys: { a: edPubHex(edUcanRoot), b: edPubHex(edUcanRoot) }, trustedRoots: ["a"], chain: [edTok1] }).data.error?.code === "bad_json"],
+  ["intoto_ed25519_valid", intotoEdOk.resized && intotoEdOk.data.verified === true && intotoEdOk.data.cryptographicVerification === true && intotoEdOk.data.verifierMode === "ed25519_std_crypto_unaudited" && intotoEdOk.data.tlogVerifierMode === "structural_non_cryptographic"],
+  ["intoto_ed25519_tampered_pae_rejected", intotoEdTampered.data.verified === false && intotoEdTampered.data.error?.code === "signature_rejected" && intotoEdTampered.data.cryptographicVerification === false && !intotoEdTampered.data.warning?.includes("verified via")],
+  ["intoto_ed25519_wrong_key_rejected", intotoEdWrongKey.data.verified === false && intotoEdWrongKey.data.error?.code === "signature_rejected" && intotoEdWrongKey.data.cryptographicVerification === false],
+  ["intoto_ed25519_conflict_missing_and_downgrade", callExport("intoto_verify", { denyByDefault: true, sigMode: "ed25519", trustedKeys: intotoEdKeys, dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }] } }).data.error?.code === "bad_json" && callExport("intoto_verify", { sigMode: "ed25519", dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }] } }).data.error?.code === "bad_json" && callExport("intoto_verify", { trustedKeys: intotoEdKeys, dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "ci-ed25519", sig: edIntotoSig }] } }).data.error?.code === "bad_json" && callExport("intoto_verify", { sigMode: "ed25519", trustedKeys: { a: edPubHex(edIntoto), b: edPubHex(edIntoto) }, dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "a", sig: edIntotoSig }] } }).data.error?.code === "bad_json"],
+  ["studio_appjs_ed25519_presets_pass", studioUcanEd.data.valid === true && studioUcanEd.data.cryptographicVerification === true && studioUcanEd.data.rootIssuer === "did:key:demo-root" && studioIntotoEd.data.verified === true && studioIntotoEd.data.cryptographicVerification === true && studioIntotoEd.data.tlogVerifierMode === "structural_non_cryptographic"],
   ["dap_init_ok", dapInit.data.ok === true && dapInit.data.sessionStateAfter === "initialized"],
   ["dap_step_before_init_blocked", dapBlocked.data.ok === false && dapBlocked.data.error?.code === "session_not_ready"],
   ["dap_utf8_and_resize", dapUtf8.resized && dapUtf8.firstReturn < 0 && dapUtf8.data.ok === true && dapUtf8.data.response?.body?.result?.includes("héllo 🚀")],

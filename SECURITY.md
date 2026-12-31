@@ -8,16 +8,20 @@
 
 - **Pre-alpha toolchain:** Built on **Blood `v0.0.28`** (pre-1.0). Language syntax, optimizer behavior, and ABI details may change before Blood `1.0`.
 - **Zero host imports in WASM:** `blood_agent_suite.wasm` is compiled with `--target wasm32-unknown-unknown --emit cdylib` and verified in CI (`bench/verify_wasm.mjs`) to have `0` host imports and `0` native C FFI dependencies.
-- **Unaudited / non-cryptographic structural defaults:**
-  - `blood_ucan.StructuralSigCap` checks a non-cryptographic `sha256-struct:<hex>` envelope digest tag only and sets `cryptographicVerification: false`. Callers **must** provide a real cryptographic verifier layer (e.g., Ed25519 via `crypto.awslc` or WebCrypto) over `VerifySigCap` for production authentication.
-  - `blood_intoto.StructuralSigCap` and `blood_intoto.StructuralLogCap` perform non-cryptographic structural checks only (SHA-256 of canonical DSSE PAE and field-shape checks for `tlogEntries`), while `DenyAllSigCap` / `DenyAllLogCap` fail closed by default. Artifact SHA-256 matching uses Blood's `std.crypto.sha256` and constant-time `std.crypto.ct_eq`. Supply audited cryptographic verifier and transparency-log layers for production supply-chain enforcement.
+- **Pure-Blood Ed25519 & unaudited / structural caveats:**
+  - `blood_ucan.Ed25519SigCap` and `blood_intoto.Ed25519SigCap` (`sigMode: "ed25519"`) perform pure-Blood RFC 8032 Ed25519 signature verification via Blood `v0.0.28` `std.crypto.ed25519_verify_bytes` (zero FFI, `caps: []`, `0` WASM host imports), rejecting non-canonical `S >= L` signatures, non-canonical base64 (requires 88-char `==` round-trip canonical standard base64), identity/small-order/non-canonical pubkeys (`00..00`, `0100..00`, `y >= p - 1` checked in tests), duplicate pubkey aliases, and unknown/malformed keys. Upstream Blood marks `std.crypto` as **pre-alpha / unaudited**; callers requiring audited cryptography should bind an audited verifier layer over `VerifySigCap`.
+  - `ed25519_sign_token` and `ed25519_sign_dsse_b64` are **test/demo helpers** accepting raw 32-byte seeds on unaudited `std.crypto` (not hardened production signers). `did:key:` issuer strings and `keyid` labels are **opaque labels** bound solely via `trustedKeys` and `trustedRoots` (no multibase key decoding is performed).
+  - `blood_ucan` (`sigMode: "ed25519"`) requires both non-empty `trustedKeys` and non-empty `trustedRoots` (a subset of `trustedKeys`), rejects delegate-as-root chains with `untrusted_root`, ignores `autoTag`, rejects `trustedKeys`/`trustedRoots` whenever `sigMode != "ed25519"` (preventing silent downgrade), and rejects `denySignatures: true` + `sigMode: "ed25519"` with `bad_json`. Both packages force `cryptographicVerification: false` on all failure verdicts and omit `"verified via..."` wording when verification fails.
+  - `blood_ucan.StructuralSigCap` (default when `sigMode` is omitted) checks a non-cryptographic `sha256-struct:<hex>` envelope digest tag only and sets `cryptographicVerification: false`.
+  - `blood_intoto.StructuralSigCap` (default) and `blood_intoto.StructuralLogCap` perform non-cryptographic structural checks only (SHA-256 of canonical DSSE PAE and field-shape checks for `tlogEntries`), while `DenyAllSigCap` / `DenyAllLogCap` fail closed. **`TransparencyLogCap` remains structural-only (`tlogVerifierMode: "structural_non_cryptographic"`) even in `sigMode: "ed25519"`** (no Rekor/CT inclusion proof verification). `Ed25519SigCap` deduplicates signatures by resolved public key via `VerifySigCap.signer_identity` so key aliases cannot double-count toward `minSignatures`. Artifact SHA-256 matching uses Blood's `std.crypto.sha256` and constant-time `std.crypto.ct_eq`.
 - **Linearity & effect boundaries:** Compile-time `caps: []` and `linear struct DelegationPermit` prevent accidental host I/O and permit reuse in pure Blood code, but do not replace external process sandboxing or host OS security boundaries when embedding the CLI or WASM module.
 
 ## Supported Versions
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.2.x` | Yes |
+| `0.1.x` | Security fixes only |
 
 ## Reporting a Vulnerability
 

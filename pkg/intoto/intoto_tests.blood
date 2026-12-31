@@ -232,3 +232,218 @@ test "intoto_p1_null_fields_and_duplicate_key_smuggling" {
     assert r_dup_ts.contains("\"verified\":false") && r_dup_ts.contains("\"code\":\"bad_json\"")
 }
 
+priv fn intoto_seed_from_hex(hex_s: str) -> [u8; 32] {
+    match decode_hex_32(hex_s) {
+        .Some(s) => s
+        .None => {
+            assert false
+            [0u8; 32]
+        }
+    }
+}
+
+test "intoto_ed25519_dsse_slsa_v1_valid_and_rejections" {
+    let seed = intoto_seed_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let other_seed = intoto_seed_from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pk = ed25519_public_hex(seed)
+    let other_pk = ed25519_public_hex(other_seed)
+
+    let artifact = "ed25519-release-artifact"
+    let real_sha = sha256_hex(artifact)
+    let stmt_s = sample_statement(real_sha)
+    let ptype = "application/vnd.in-toto+json"
+    let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+    let sig = ed25519_sign_dsse_b64(seed, ptype, std.bytes.of_str(stmt_s).view_of())
+    let env = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$sig\"}]}"
+    let tlog = "[{\"logId\":\"rekor-1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}]"
+    let pol = "{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}"
+    let tk = "{\"ci-k1\":\"$pk\"}"
+
+    // Valid Ed25519-signed DSSE SLSA v1.0 bundle
+    let r_ok = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_ok.contains("\"verified\":true")
+    assert r_ok.contains("\"verifierMode\":\"ed25519_std_crypto_unaudited\"")
+    assert r_ok.contains("\"tlogVerifierMode\":\"structural_non_cryptographic\"")
+    assert r_ok.contains("\"cryptographicVerification\":true")
+    assert r_ok.contains("verified via")
+
+    // Field-order independence
+    let r_ord = intoto_verify_json("{\"dsseEnvelope\":$env,\"artifactText\":\"$artifact\",\"policy\":$pol,\"tlogEntries\":$tlog,\"trustedKeys\":$tk,\"sigMode\":\"ed25519\"}")
+    assert r_ord.contains("\"verified\":true") && r_ord.contains("\"cryptographicVerification\":true")
+
+    // P1-3: trustedKeys with omitted sigMode, typoed "sigmode", or explicit "structural" -> bad_json
+    let r_tk_nosig = intoto_verify_json("{\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_tk_nosig.contains("\"verified\":false") && r_tk_nosig.contains("\"code\":\"bad_json\"")
+
+    let r_tk_typo = intoto_verify_json("{\"sigmode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_tk_typo.contains("\"verified\":false") && r_tk_typo.contains("\"code\":\"bad_json\"")
+
+    let r_tk_struct = intoto_verify_json("{\"sigMode\":\"structural\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_tk_struct.contains("\"verified\":false") && r_tk_struct.contains("\"code\":\"bad_json\"")
+
+    // P1-2: Empty keyid & duplicate pubkey value in trustedKeys -> bad_json
+    let r_empty_kid = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":{\"\":\"$pk\"},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_empty_kid.contains("\"verified\":false") && r_empty_kid.contains("\"code\":\"bad_json\"")
+
+    let r_dup_pk = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":{\"ci-k1\":\"$pk\",\"ci-k2\":\"$pk\"},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_dup_pk.contains("\"verified\":false") && r_dup_pk.contains("\"code\":\"bad_json\"")
+
+    // P1-2: Even bypassing JSON parser directly, Ed25519SigCap deduplicates aliases by resolved pubkey for minSignatures: 2
+    let alias_map: std.Map<str, str> = std.Map.new()
+    alias_map.insert("ci-k1", pk.clone())
+    alias_map.insert("ci-k2", pk.clone())
+    let alias_env = DsseEnvelope {
+        payload_type: ptype.clone(),
+        payload_b64: b64.clone(),
+        payload_bytes: std.bytes.of_str(stmt_s),
+        signatures: [DsseSignature { keyid: "ci-k1", sig_b64: sig.clone() }, DsseSignature { keyid: "ci-k2", sig_b64: sig.clone() }],
+    }
+    let alias_stmt = parse_slsa_statement(alias_env.payload_bytes.view_of()) catch {
+        _ => {
+            assert false
+            ProvenanceStatement { statement_type: "", predicate_type: "", build_type: "", builder_id: "", invocation_id: "", subjects: [], resolved_deps: [] }
+        }
+    }
+    let alias_pol = PolicyConfig {
+        allowed_builders: ["https://github.com/actions/runner"],
+        allowed_build_types: ["https://slsa.dev/blood/build/v1"],
+        require_tlog: true,
+        min_signatures: 2u64,
+        expected_artifact_sha256: real_sha.clone(),
+    }
+    let alias_tlog: Vec<TlogEntry> = [TlogEntry { log_id: "rekor-1", integrated_time: 1700000000u64, body_sha256: real_sha.clone() }]
+    provide { Ed25519SigCap(alias_map), StructuralLogCap } {
+        let alias_res = try evaluate_bundle_policy(alias_env, alias_stmt, alias_tlog.view_of(), alias_pol)
+        assert alias_res.is_err()
+    }
+
+    // Tampered payload (PAE mismatch) rejected with cryptographicVerification: false and honest warning
+    let stmt_tampered = sample_statement(sha256_hex("evil-artifact"))
+    let b64_tampered = std.enc.base64_str(std.bytes.of_str(stmt_tampered).view_of(), .Standard)
+    let env_tampered = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64_tampered\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$sig\"}]}"
+    let r_pae = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_tampered,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_pae.contains("\"verified\":false") && r_pae.contains("\"code\":\"signature_rejected\"") && r_pae.contains("\"cryptographicVerification\":false") && !r_pae.contains("verified via")
+
+    // Tampered artifact digest rejected with cryptographicVerification: false
+    let r_art = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"tampered-artifact\",\"policy\":$pol}")
+    assert r_art.contains("\"verified\":false") && r_art.contains("\"code\":\"digest_mismatch\"") && r_art.contains("\"cryptographicVerification\":false") && r_art.contains("\"verifierMode\":\"ed25519_std_crypto_unaudited\"") && !r_art.contains("verified via")
+
+    // Builder denied in ed25519 mode emits cryptographicVerification: false
+    let bad_pol = "{\"allowedBuilders\":[],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}"
+    let r_bden = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$bad_pol}")
+    assert r_bden.contains("\"verified\":false") && r_bden.contains("\"code\":\"builder_denied\"") && r_bden.contains("\"cryptographicVerification\":false") && !r_bden.contains("verified via")
+
+    // Non-canonical base64 (missing ==, trailing whitespace, URL-safe, non-zero pad bit) and S >= L rejected
+    let nopad = sig[0u64..86u64]
+    let env_nopad = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$nopad\"}]}"
+    let r_nopad = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_nopad,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_nopad.contains("\"verified\":false")
+
+    let env_ws = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$sig \"}]}"
+    let r_ws = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_ws,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_ws.contains("\"verified\":false")
+
+    let urlsafe_sig = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-w=="
+    let env_url = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$urlsafe_sig\"}]}"
+    let r_url = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_url,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_url.contains("\"verified\":false")
+
+    let nzpad_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCx=="
+    let mal_b64 = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVMjHhyqgZOBJ27MBP78pOA0lv18FlbviRlUUFDjnoQGw=="
+    let v1_map: std.Map<str, str> = std.Map.new()
+    v1_map.insert("ci-k1", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    provide { Ed25519SigCap(v1_map) } {
+        assert !VerifySigCap.verify("ci-k1", "", nzpad_b64)
+        assert !VerifySigCap.verify("ci-k1", "", mal_b64)
+    }
+
+    // Wrong key for keyid rejected
+    let wrong_tk = "{\"ci-k1\":\"$other_pk\"}"
+    let r_wrong = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$wrong_tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_wrong.contains("\"verified\":false") && r_wrong.contains("\"code\":\"signature_rejected\"") && r_wrong.contains("\"cryptographicVerification\":false")
+
+    // Unknown keyid rejected
+    let unk_tk = "{\"other-k\":\"$pk\"}"
+    let r_unk = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$unk_tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_unk.contains("\"verified\":false") && r_unk.contains("\"code\":\"signature_rejected\"")
+
+    // Truncated signature (32 bytes, SHA-256 structural sig) rejected in ed25519 mode
+    let struct_sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+    let env_trunc = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"$struct_sig\"}]}"
+    let r_trunc = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_trunc,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_trunc.contains("\"verified\":false") && r_trunc.contains("\"code\":\"signature_rejected\"")
+
+    // Bad base64 signature rejected
+    let env_badb64 = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"ci-k1\",\"sig\":\"***bad***\"}]}"
+    let r_b64 = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env_badb64,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_b64.contains("\"verified\":false") && r_b64.contains("\"code\":\"invalid_base64\"") && r_b64.contains("\"verifierMode\":\"ed25519_std_crypto_unaudited\"")
+
+    // sigMode validation, conflict, missing/empty/duplicate/65-entry trustedKeys
+    let r_bad_mode = intoto_verify_json("{\"sigMode\":\"ecdsa\",\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_bad_mode.contains("\"verified\":false") && r_bad_mode.contains("\"code\":\"bad_json\"")
+
+    let r_conflict = intoto_verify_json("{\"denyByDefault\":true,\"sigMode\":\"ed25519\",\"trustedKeys\":$tk,\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_conflict.contains("\"verified\":false") && r_conflict.contains("\"code\":\"bad_json\"")
+
+    let r_deny_mode = intoto_verify_json("{\"sigMode\":\"deny\",\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_deny_mode.contains("\"verified\":false") && r_deny_mode.contains("\"verifierMode\":\"deny_all\"") && r_deny_mode.contains("\"tlogVerifierMode\":\"deny_all\"")
+
+    let r_no_tk = intoto_verify_json("{\"sigMode\":\"ed25519\",\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_no_tk.contains("\"verified\":false") && r_no_tk.contains("\"code\":\"bad_json\"") && r_no_tk.contains("\"cryptographicVerification\":false") && !r_no_tk.contains("verified via")
+
+    let r_empty_tk = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":{},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_empty_tk.contains("\"verified\":false") && r_empty_tk.contains("\"code\":\"bad_json\"")
+
+    let r_dup_tk = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":{\"ci-k1\":\"$pk\",\"ci-k1\":\"$other_pk\"},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_dup_tk.contains("\"verified\":false") && r_dup_tk.contains("\"code\":\"bad_json\"")
+
+    let r_non_str = intoto_verify_json("{\"sigMode\":\"ed25519\",\"trustedKeys\":{\"ci-k1\":123},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    assert r_non_str.contains("\"verified\":false") && r_non_str.contains("\"code\":\"bad_json\"")
+
+    let tk65 = std.bytes.Bytes.with_capacity(6144u64)
+    tk65.push_str("{\"sigMode\":\"ed25519\",\"trustedKeys\":{")
+    let ki: u64 = 0u64
+    while ki < 65u64 {
+        if ki > 0u64 { tk65.push_byte(44u8) }
+        let buf32: [u8; 32] = [0u8; 32]
+        buf32[0u64] = ki.to_u8()
+        let kh = std.enc.hex_32(buf32)
+        tk65.push_str("\"k$ki\":\"$kh\"")
+        ki += 1u64
+    }
+    tk65.push_str("},\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"artifactText\":\"$artifact\",\"policy\":$pol}")
+    let r_tk65 = intoto_verify_json(tk65.view_of())
+    assert r_tk65.contains("\"verified\":false") && r_tk65.contains("\"code\":\"bad_json\"")
+}
+
+test "verify_property_intoto_ed25519_rejects_wrong_key_and_tampered_body" {
+    let seed = intoto_seed_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let wrong_seed = intoto_seed_from_hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pk = ed25519_public_hex(seed)
+    let wrong_pk = ed25519_public_hex(wrong_seed)
+    let ptype = "application/vnd.in-toto+json"
+
+    verify.property(.{ seed: 202653u64, trials: 20u64, name: "intoto_ed25519_soundness" }) { mut t =>
+        let n = t.pick(10000u64)
+        let body = "payload-$n"
+        let body2 = "payload-${n + 1u64}"
+        let sig = ed25519_sign_dsse_b64(seed, ptype, body)
+        let pae = encode_dsse_pae(ptype, body)
+        let pae2 = encode_dsse_pae(ptype, body2)
+        let good_map: std.Map<str, str> = std.Map.new()
+        good_map.insert("k1", pk.clone())
+        let bad_map: std.Map<str, str> = std.Map.new()
+        bad_map.insert("k1", wrong_pk.clone())
+        let ok = provide { Ed25519SigCap(good_map) } {
+            VerifySigCap.verify("k1", pae.view_of(), sig)
+        }
+        let reject_body = provide { Ed25519SigCap(good_map) } {
+            !VerifySigCap.verify("k1", pae2.view_of(), sig)
+        }
+        let reject_key = provide { Ed25519SigCap(bad_map) } {
+            !VerifySigCap.verify("k1", pae.view_of(), sig)
+        }
+        ok && reject_body && reject_key
+    }
+}
+

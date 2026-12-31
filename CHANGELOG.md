@@ -2,6 +2,18 @@
 
 All notable changes to `blood-agent-suite` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Added
+- **Pure-Blood RFC 8032 Ed25519 verifiers (`std.crypto`, zero FFI, `caps: []`, `0` WASM host imports):**
+  - `pkg/ucan` (`blood_ucan`): Added `decode_hex_32`, `ed25519_public_hex`, `ed25519_sign_token` (test/demo helper taking raw seeds on unaudited `std.crypto`), and parameterized `pub layer Ed25519SigCap(trusted_keys: std.Map<str, str>): VerifySigCap` accepting `"ed25519:<128-lowercase-hex>"` and canonical 88-char `"ed25519-b64:<std-b64==>"` signatures (`mode_label() = "ed25519_std_crypto_unaudited"`, `is_cryptographic() = true`). Extended `ucan_verify_bytes_into` backwards-compatibly with optional `sigMode` (`"structural" | "ed25519" | "deny"`), `trustedKeys` (max 64 unique non-empty issuer IDs and unique 64-lowercase-hex pubkeys; rejected outside `ed25519` mode to prevent silent downgrade), and `trustedRoots` (required non-empty subset of `trustedKeys` in `ed25519` mode; enforces `chain[0].iss` with `untrusted_root`). Emits `rootIssuer`, `leafAudience`, and `effectiveCaps` on success (empty/`[]` on failure) and forces `cryptographicVerification: false` with truthful outcome-aware warnings on all failures. Added RFC 8032 vectors #1–#3, `S >= L`, identity/small-order/non-canonical pubkey, delegate-as-root, non-canonical base64, tamper/downgrade tests, and a `pkg/verify` soundness property test.
+  - `pkg/intoto` (`blood_intoto`): Added `decode_hex_32`, `ed25519_public_hex`, `ed25519_sign_dsse_b64` (test/demo helper taking raw seeds on unaudited `std.crypto`), and parameterized `pub layer Ed25519SigCap(trusted_keys: std.Map<str, str>): VerifySigCap` verifying strict canonical 88-char standard-base64 64-byte Ed25519 signatures over canonical DSSE v1 PAE. Extended `intoto_verify_bytes_into` backwards-compatibly with optional `sigMode` and `trustedKeys` (same caps, non-empty unique key IDs, unique pubkey values, downgrade rejection, and conflict guards), added `VerifySigCap.signer_identity` to deduplicate signatures by resolved pubkey against `minSignatures`, added `tlogVerifierMode` to keep `StructuralLogCap` / `DenyAllLogCap` semantics transparent, and forced `cryptographicVerification: false` with outcome-aware warnings on all failures. Added Ed25519 SLSA v1.0 unit tests and a `pkg/verify` soundness property test.
+- **Browser WASM Studio (`docs/`):**
+  - Added deterministic synthetic-seed **"Ed25519 Verified (RFC 8032)"** presets (public keys + signatures only, no private seeds; `trustedRoots` included on `ucan`) to both `ucan` and `intoto` tabs, executing zero-import WASM Ed25519 verification in any browser regardless of WebCrypto Ed25519 support. Updated notice text with upstream Blood `v0.0.28` `std.crypto` pre-alpha/unaudited and `StructuralLogCap` caveats.
+- **Verification & Benchmarks (`bench/`):**
+  - Extended `bench/verify_wasm.mjs` (including live execution of the embedded `docs/app.js` Ed25519 presets and negative root/downgrade/alias checks) and `bench/smoke_cli.mjs` with `node:crypto` Ed25519 accept/reject and `untrusted_root` checks; added reproducible 50-call `ed25519_wasm_in_process` timing to `bench/bench_suite.mjs`.
+  - Measured on `Windows x64`: `54/54` Blood unit/property tests, `0` lint findings, `56/56` WASM checks (`508,220 B` raw / `198,530 B` gzip / `157,456 B` Brotli, `0` host imports; CI `Linux x64` Brotli size may differ slightly), `11/11` native CLI smoke checks (`1,318,912 B`), and Ed25519 WASM timing (`314.6 µs` 2-hop UCAN, `162.5 µs` 1-sig in-toto DSSE).
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

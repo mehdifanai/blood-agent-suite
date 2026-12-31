@@ -139,6 +139,74 @@ for (const [key, expName] of Object.entries(EXPORTS)) {
   ex.blood_free(outPtr, outCap);
 }
 
+// 1b. Reproducible Ed25519 WASM timing (50 iterations after 5 warmups)
+const edUcanRoot = crypto.generateKeyPairSync("ed25519");
+const edUcanA = crypto.generateKeyPairSync("ed25519");
+const edIntotoKey = crypto.generateKeyPairSync("ed25519");
+const edPubHex = (pair) => pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+function canonicalUcan(tok) {
+  const parts = [`UCANv1 ${Buffer.byteLength(tok.version)}:${tok.version} ${Buffer.byteLength(tok.iss)}:${tok.iss} ${Buffer.byteLength(tok.aud)}:${tok.aud} ${tok.nbf}..${tok.exp} ${Buffer.byteLength(tok.nonce)}:${tok.nonce} `];
+  for (const c of tok.caps) {
+    const [scheme, action, ...rest] = c.split(":");
+    const resource = rest.join(":");
+    parts.push(`${Buffer.byteLength(scheme)}:${scheme}/${Buffer.byteLength(action)}:${action}/${Buffer.byteLength(resource)}:${resource},`);
+  }
+  return Buffer.from(parts.join(""), "utf8");
+}
+const edTok1 = { version: "1.0.0", iss: "did:key:root", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/repo/**"] };
+edTok1.sig = `ed25519:${crypto.sign(null, canonicalUcan(edTok1), edUcanRoot.privateKey).toString("hex")}`;
+const edTok2 = { version: "1.0.0", iss: "did:key:a", aud: "did:key:b", nbf: 150, exp: 400, nonce: "n2", caps: ["fs:read:/repo/src/*.blood"] };
+edTok2.sig = `ed25519-b64:${crypto.sign(null, canonicalUcan(edTok2), edUcanA.privateKey).toString("base64")}`;
+const edPayloads = {
+  ucan_ed25519_2hop: JSON.stringify({
+    now: 200,
+    sigMode: "ed25519",
+    trustedKeys: { "did:key:root": edPubHex(edUcanRoot), "did:key:a": edPubHex(edUcanA) },
+    trustedRoots: ["did:key:root"],
+    chain: [edTok1, edTok2],
+  }),
+  intoto_ed25519_1sig: JSON.stringify({
+    sigMode: "ed25519",
+    trustedKeys: { "k-ed": edPubHex(edIntotoKey) },
+    dsseEnvelope: {
+      payloadType: ptype,
+      payload: payloadB64,
+      signatures: [{ keyid: "k-ed", sig: crypto.sign(null, pae, edIntotoKey.privateKey).toString("base64") }],
+    },
+    tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }],
+    artifactText: artifact,
+    policy: {
+      allowedBuilders: ["https://github.com/actions/runner"],
+      allowedBuildTypes: ["https://slsa.dev/blood/build/v1"],
+      requireTlog: true,
+      minSignatures: 1,
+    },
+  }),
+};
+const edExportMap = { ucan_ed25519_2hop: "ucan_verify_chain", intoto_ed25519_1sig: "intoto_verify" };
+const edWasmResults = {};
+for (const [key, expName] of Object.entries(edExportMap)) {
+  const inBytes = enc.encode(edPayloads[key]);
+  const inPtr = ex.blood_alloc(inBytes.length, 16) >>> 0;
+  const outCap = 16384;
+  const outPtr = ex.blood_alloc(outCap, 16) >>> 0;
+  new Uint8Array(ex.memory.buffer).set(inBytes, inPtr);
+  for (let w = 0; w < 5; w++) {
+    const n = ex[expName](inPtr, inBytes.length, outPtr, outCap);
+    if (n <= 0) throw new Error(`${expName} warmup returned ${n}`);
+  }
+  const edIters = 50;
+  const t0 = process.hrtime.bigint();
+  for (let i = 0; i < edIters; i++) {
+    const n = ex[expName](inPtr, inBytes.length, outPtr, outCap);
+    if (n <= 0) throw new Error(`${expName} returned ${n}`);
+  }
+  const meanUs = Number(process.hrtime.bigint() - t0) / edIters / 1000;
+  edWasmResults[key] = { mean_us: Number(meanUs.toFixed(1)), iters: edIters };
+  ex.blood_free(inPtr, inBytes.length);
+  ex.blood_free(outPtr, outCap);
+}
+
 // 2. Node.js V8 equivalent in-process peers
 function nodeDap(raw) {
   const msg = JSON.parse(raw);
@@ -224,6 +292,7 @@ console.log(JSON.stringify({
   cli_raw_bytes: cliBytes,
   iters_per_workload: iters,
   blood_wasm_in_process: wasmResults,
+  ed25519_wasm_in_process: edWasmResults,
   node_v8_in_process: nodeResults,
   blood_native_cli_spawn: cliResults,
 }, null, 2));
