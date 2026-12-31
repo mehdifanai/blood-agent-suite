@@ -188,3 +188,57 @@ test "dap_header_too_large_body_too_large_leading_ws_and_wrapper_validation" {
     assert bad_eval_flag.contains("\"ok\":false")
     assert bad_eval_flag.contains("invalid_message")
 }
+
+test "dap_p1_frame_id_overflow_terminate_and_stopped_event" {
+    // 1. Huge frameId returns clean JSON error instead of panicking/trapping
+    let ovf = dap_dispatch_json("{\"sessionState\":\"stopped\",\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"scopes\\\",\\\"arguments\\\":{\\\"frameId\\\":18446744073709551615}}\"}")
+    assert ovf.contains("\"ok\":false")
+    assert ovf.contains("\"code\":\"invalid_message\"")
+
+    let sess = new_session()
+    sess.state = .Stopped
+    provide { MockProcessCap, MockBreakpointCap, MockMemoryReadCap, MockEvalCap } {
+        let r_ovf = dispatch_dap(mut sess, "{\"seq\":1,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":18446744073709551615}}")
+        assert !r_ovf.ok && r_ovf.error_code == "invalid_message" && sess.state == .Stopped
+
+        // 2. Incoming stopped event transitions Running -> Stopped
+        let r_cont = dispatch_dap(mut sess, "{\"seq\":2,\"type\":\"request\",\"command\":\"continue\"}")
+        assert r_cont.ok && sess.state == .Running
+
+        let r_stop = dispatch_dap(mut sess, "{\"seq\":3,\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":1}}")
+        assert r_stop.ok && r_stop.state_before == .Running && r_stop.state_after == .Stopped && sess.state == .Stopped
+
+        // 3. terminate request transitions Stopped/Running/Launched -> Terminated
+        let r_term = dispatch_dap(mut sess, "{\"seq\":4,\"type\":\"request\",\"command\":\"terminate\"}")
+        assert r_term.ok && r_term.state_after == .Terminated && sess.state == .Terminated
+
+        // Further commands disallowed after terminate
+        let r_after = dispatch_dap(mut sess, "{\"seq\":5,\"type\":\"request\",\"command\":\"next\"}")
+        assert !r_after.ok && r_after.error_code == "session_terminated"
+    }
+
+    // 4. terminate disallowed before launch/attach (Created / Initialized)
+    let term_early = try check_session_transition(.Created, "terminate")
+    let term_init = try check_session_transition(.Initialized, "terminate")
+    assert term_early.is_err() && term_init.is_err()
+}
+
+test "dap_p1_null_and_duplicate_frame_id_and_wrapper_fields" {
+    let fid_null = dap_dispatch_json("{\"sessionState\":\"stopped\",\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"scopes\\\",\\\"arguments\\\":{\\\"frameId\\\":null}}\"}")
+    assert fid_null.contains("\"ok\":false") && fid_null.contains("\"code\":\"invalid_message\"")
+
+    let fid_dup = dap_dispatch_json("{\"sessionState\":\"stopped\",\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"scopes\\\",\\\"arguments\\\":{\\\"frameId\\\":1,\\\"frameId\\\":18446744073709551615}}\"}")
+    assert fid_dup.contains("\"ok\":false") && fid_dup.contains("\"code\":\"invalid_message\"")
+
+    let ae_null = dap_dispatch_json("{\"sessionState\":\"stopped\",\"allowEval\":null,\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"evaluate\\\",\\\"arguments\\\":{\\\"expression\\\":\\\"x\\\"}}\"}")
+    assert ae_null.contains("\"ok\":false") && ae_null.contains("\"code\":\"invalid_message\"")
+
+    let st_null = dap_dispatch_json("{\"sessionState\":null,\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"initialize\\\"}\"}")
+    assert st_null.contains("\"ok\":false") && st_null.contains("\"code\":\"invalid_message\"")
+
+    let fr_null = dap_dispatch_json("{\"frame\":null}")
+    assert fr_null.contains("\"ok\":false") && fr_null.contains("\"code\":\"invalid_message\"")
+
+    let ae_dup = dap_dispatch_json("{\"sessionState\":\"stopped\",\"allowEval\":true,\"allowEval\":false,\"frame\":\"{\\\"seq\\\":1,\\\"type\\\":\\\"request\\\",\\\"command\\\":\\\"evaluate\\\",\\\"arguments\\\":{\\\"expression\\\":\\\"x\\\"}}\"}")
+    assert ae_dup.contains("\"ok\":false") && ae_dup.contains("\"code\":\"invalid_message\"")
+}

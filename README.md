@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-agent-suite" width="440" />
 </picture>
 
-A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundling **six zero-capability (`caps: []`) agent, capability, statechart, and supply-chain libraries** with a `0`-import 6-export WebAssembly C-ABI module (`111.2 KiB` Brotli) and a native CLI wrapper.
+A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundling **six zero-capability (`caps: []`) agent, capability, statechart, and supply-chain libraries** with a `0`-import 6-export WebAssembly C-ABI module (`124.4 KiB` Brotli) and a native CLI wrapper.
 
 [Live WASM Studio](https://mehdifanai.github.io/blood-agent-suite/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -30,7 +30,7 @@ A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundl
 
 | Package | Path | WASM Export | Summary | Install (`blood pkg add`) |
 | --- | --- | --- | --- | --- |
-| **`blood_dap`** | `pkg/dap` | `dap_dispatch` | DAP 1.68 `Content-Length` streaming framer, typed codecs for 15 commands (`initialize`, `launch`, `attach`, `setBreakpoints`, `configurationDone`, `threads`, `stackTrace`, `scopes`, `variables`, `continue`, `next`, `stepIn`, `evaluate`, `runInTerminal`, `disconnect`), `ProcessCap`/`BreakpointCap`/`MemoryReadCap`/`EvalCap` effects, lifecycle guards | `blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/dap` |
+| **`blood_dap`** | `pkg/dap` | `dap_dispatch` | DAP 1.68 `Content-Length` streaming framer, typed codecs for 16 commands (`initialize`, `launch`, `attach`, `setBreakpoints`, `configurationDone`, `threads`, `stackTrace`, `scopes`, `variables`, `continue`, `next`, `stepIn`, `evaluate`, `runInTerminal`, `terminate`, `disconnect`), `ProcessCap`/`BreakpointCap`/`MemoryReadCap`/`EvalCap` effects, lifecycle guards | `blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/dap` |
 | **`blood_agui`** | `pkg/agui` | `agui_reduce` | AG-UI SSE/NDJSON framer (`RUN_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`, `STATE_SNAPSHOT`, `STATE_DELTA`), ordered JSON DOM, strict RFC 6901/6902 atomic patch reducer with full rollback, `ToolApprovalCap`/`StatePatchCap` effects | `blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/agui` |
 | **`blood_ucan`** | `pkg/ucan` | `ucan_verify_chain` | UCAN v1 / Biscuit-style attenuated capability engine with compile-time **`linear struct DelegationPermit`**, hierarchical resource/action attenuation, path-traversal rejection, TTL/revocation/linkage checks, pluggable `VerifySigCap` | `blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/ucan` |
 | **`blood_statechart`** | `pkg/statechart` | `statechart_check` | SCXML / XState-compatible hierarchical statechart engine (atomic, compound, parallel, final, shallow history, guards, entry/exit/transition actions) + bounded BFS/DFS reachability, deadlock, livelock &amp; invariant model checker | `blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/statechart` |
@@ -44,7 +44,7 @@ A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundl
 GitHub Pages builds `blood_agent_suite.wasm` directly from source into `_site/blood_agent_suite.wasm` (zero committed `.wasm` binaries in Git):
 
 - **Live URL:** [mehdifanai.github.io/blood-agent-suite](https://mehdifanai.github.io/blood-agent-suite/)
-- **WASM Module:** `344,175 B` (`336.1 KiB`) raw · `139,757 B` (`136.5 KiB`) gzip · **`113,867 B` (`111.2 KiB`) Brotli** · **`0` host imports** · 6 C-ABI exports
+- **WASM Module:** `415,995 B` (`406.2 KiB`) raw · `160,364 B` (`156.6 KiB`) gzip · **`127,350 B` (`124.4 KiB`) Brotli** · **`0` host imports** · 6 C-ABI exports
 
 ---
 
@@ -54,12 +54,12 @@ Measured locally on `Windows x64` (`4,000` iterations/workload, 20 batched media
 
 | Workload | Blood WASM (`--opt z`) | WASM ops/s | Blood CLI Spawn (cold) | Node.js `v24.24.0` (minimal peer) | Python `3.15.3` (minimal peer) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dap` | `3.67 µs` | `272,220` | `4.91 ms` | `0.89 µs` | `3.79 µs` |
-| `agui` | `8.12 µs` | `123,092` | `5.05 ms` | `1.75 µs` | `4.47 µs` |
-| `ucan` | `8.14 µs` | `122,835` | `5.09 ms` | `0.63 µs` | `3.15 µs` |
-| `statechart` | `8.00 µs` | `125,039` | `5.22 ms` | `0.82 µs` | `3.47 µs` |
-| `intoto` | `8.60 µs` | `116,225` | `5.35 ms` | `3.87 µs` | `7.09 µs` |
-| `mesh` | `5.85 µs` | `170,926` | `5.12 ms` | `0.66 µs` | `3.27 µs` |
+| `dap` | `3.74 µs` | `267,380` | `5.35 ms` | `0.87 µs` | `3.80 µs` |
+| `agui` | `8.54 µs` | `117,137` | `5.38 ms` | `1.75 µs` | `4.44 µs` |
+| `ucan` | `6.85 µs` | `145,900` | `5.30 ms` | `0.63 µs` | `3.17 µs` |
+| `statechart` | `8.18 µs` | `122,324` | `5.09 ms` | `0.81 µs` | `3.36 µs` |
+| `intoto` | `8.55 µs` | `116,925` | `4.78 ms` | `4.14 µs` | `7.03 µs` |
+| `mesh` | `5.05 µs` | `197,981` | `5.13 ms` | `0.68 µs` | `3.22 µs` |
 
 *(The Node.js and Python peer snippets are minimal baseline floors omitting full RFC 6901/6902 validation, path-traversal/glob attenuation, deadlock/livelock checking, and cross-protocol framing. Blood CLI timings measure full OS subprocess cold start + execution, not in-process calls.)*
 
@@ -68,7 +68,7 @@ Measured locally on `Windows x64` (`4,000` iterations/workload, 20 batched media
 ## Quick Start
 
 ```sh
-# 1. Check, lint (0 warnings, 0 advice), and run all 36 unit + pkg/verify property tests
+# 1. Check, lint (0 warnings, 0 advice), and run all 48 unit + pkg/verify property tests
 blood --db .blood-db check --all-errors
 blood --db .blood-db lint
 blood --db .blood-db test --release

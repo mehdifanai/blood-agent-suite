@@ -4,7 +4,7 @@ const dec = new TextDecoder();
 const PACKAGES = {
   dap: {
     exportName: "dap_dispatch",
-    summary: "Strict DAP 1.68 Content-Length framer, 15 typed commands, algebraic effects (ProcessCap, BreakpointCap, MemoryReadCap, EvalCap), and lifecycle state machine.",
+    summary: "Strict DAP 1.68 Content-Length framer, 16 typed commands, algebraic effects (ProcessCap, BreakpointCap, MemoryReadCap, EvalCap), and lifecycle state machine.",
     okField: "ok",
     presets: [
       {

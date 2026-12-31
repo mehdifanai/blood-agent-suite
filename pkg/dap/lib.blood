@@ -278,6 +278,9 @@ pub layer MockMemoryReadCap: MemoryReadCap {
         ]
     }
     fn read_scopes(frame_id: u64) -> Vec<DapScope> {
+        if frame_id > (std.u64.MAX - 2u64) / 10u64 {
+            return []
+        }
         [
             DapScope { name: "Locals", variables_reference: frame_id * 10u64 + 1u64, expensive: false },
             DapScope { name: "Globals", variables_reference: frame_id * 10u64 + 2u64, expensive: true },
@@ -630,7 +633,7 @@ pub fn is_supported_command(cmd: str) -> bool {
     match cmd {
         "initialize" | "launch" | "attach" | "setBreakpoints" | "configurationDone" |
         "threads" | "stackTrace" | "scopes" | "variables" | "continue" |
-        "next" | "stepIn" | "evaluate" | "runInTerminal" | "disconnect" => true
+        "next" | "stepIn" | "evaluate" | "runInTerminal" | "terminate" | "disconnect" => true
         _ => false
     }
 }
@@ -692,6 +695,12 @@ pub fn check_session_transition(state: DapSessionState, command: str) -> DapSess
                 fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
             }
             state
+        }
+        "terminate" => {
+            if state == .Created || state == .Initialized {
+                fail .SessionNotReady { state: session_state_str(state), command: command.clone() }
+            }
+            .Terminated
         }
         "disconnect" => .Terminated
         _ => fail .UnsupportedCommand { command: command.clone() }
@@ -943,7 +952,7 @@ pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult n
         let fr = try { parse_dap_frame(trimmed)? } catch {
             e => {
                 let s = session.next_seq
-                session.next_seq += 1u64
+                if session.next_seq < std.u64.MAX { session.next_seq += 1u64 }
                 return make_error_result(state_before, "", "", 0u64, s, e)
             }
         }
@@ -952,7 +961,7 @@ pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult n
         std.text.from_utf8_slice(trimmed) catch {
             std.Malformed { .. } => {
                 let s = session.next_seq
-                session.next_seq += 1u64
+                if session.next_seq < std.u64.MAX { session.next_seq += 1u64 }
                 return make_error_result(state_before, "", "", 0u64, s, .InvalidUtf8)
             }
         }
@@ -960,19 +969,24 @@ pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult n
     let msg = try { decode_dap_message(json_str)? } catch {
         e => {
             let s = session.next_seq
-            session.next_seq += 1u64
+            if session.next_seq < std.u64.MAX { session.next_seq += 1u64 }
             return make_error_result(state_before, "", "", 0u64, s, e)
         }
     }
     let resp_seq = session.next_seq
-    session.next_seq += 1u64
+    if session.next_seq < std.u64.MAX { session.next_seq += 1u64 }
     if msg.kind == .Event || msg.kind == .Response {
+        let state_after = state_before
+        if msg.kind == .Event && msg.name == "stopped" && state_before == .Running {
+            session.state = .Stopped
+            state_after = .Stopped
+        }
         return DapDispatchResult {
             ok: true,
             message_kind: message_kind_str(msg.kind),
             command: msg.name,
             state_before,
-            state_after: state_before,
+            state_after,
             response_json: "",
             framed_response: "",
             error_code: "",
@@ -1044,9 +1058,42 @@ pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult n
             body_json = encode_stack_body(frames.view_of())
         }
         "scopes" => {
-            let fid = if args_opt is .Some(a) {
-                a.u64_or("frameId", 10u64) catch { std.json.Bad { .. } => 10u64 }
-            } else { 10u64 }
+            let fid: u64 = 10u64
+            if args_opt is .Some(a) {
+                let seen_fid = false
+                let ait = a
+                loop {
+                    let next_opt = ait.next_field() catch {
+                        std.json.Bad { .. } => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "invalid scopes arguments" })
+                    }
+                    let .Some(af) = next_opt else { break }
+                    let afk = af.key_str() catch {
+                        std.json.Bad { .. } => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "invalid scopes argument key" })
+                    }
+                    if afk == "frameId" {
+                        if seen_fid {
+                            return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "duplicate frameId argument" })
+                        }
+                        seen_fid = true
+                        let fvk = af.value.kind() catch {
+                            std.json.Bad { .. } => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "invalid frameId value" })
+                        }
+                        if fvk != .Number {
+                            return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "frameId must be unsigned integer" })
+                        }
+                        let fraw = af.value.raw() catch {
+                            std.json.Bad { .. } => return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "invalid frameId value" })
+                        }
+                        let parsed_fid = parse_strict_u64_slice(fraw, 0u64, fraw.len()) ?? {
+                            return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "frameId must be unsigned integer" })
+                        }
+                        fid = parsed_fid
+                    }
+                }
+            }
+            if fid > (std.u64.MAX - 2u64) / 10u64 {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .InvalidMessage { detail: "frameId out of supported range" })
+            }
             let scopes = MemoryReadCap.read_scopes(fid)
             if scopes.len() == 0u64 {
                 return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "MemoryReadCap", command: msg.name.clone() })
@@ -1101,6 +1148,12 @@ pub fn dispatch_dap(mut session: DapSession, input: [u8]) -> DapDispatchResult n
             push_json_kv_u64(mut tb, "processId", pid, false)
             tb.push_byte(125u8)
             body_json = tb.to_str() catch { std.Malformed { .. } => "{}" }
+        }
+        "terminate" => {
+            if !ProcessCap.disconnect_target(true) {
+                return make_error_result(state_before, message_kind_str(msg.kind), msg.name, msg.seq, resp_seq, .CapabilityDenied { cap: "ProcessCap", command: msg.name.clone() })
+            }
+            body_json = "{}"
         }
         "disconnect" => {
             let term = if args_opt is .Some(a) {
@@ -1179,54 +1232,54 @@ pub fn dap_dispatch_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
             DapError.SessionTerminated { .. } | DapError.CapabilityDenied { .. } => Option.None
         }
         if cur_opt is .Some(cur) {
-            if (cur.opt_str("frame") catch { std.json.Bad { .. } => .None }) is .Some(fr) {
-                use_wrapper = true
-                payload_str = fr
-                let st_res = try cur.opt_str("sessionState")
-                match st_res {
-                    .Ok(.Some(st)) => {
+            let seen_frame = false
+            let seen_state = false
+            let seen_ae = false
+            let wrap_err = ""
+            let wit = cur
+            loop {
+                let next_opt = wit.next_field() catch { std.json.Bad { .. } => { wrap_err = "invalid wrapper field"; break } }
+                let .Some(wf) = next_opt else { break }
+                let wfk = wf.key_str() catch { std.json.Bad { .. } => { wrap_err = "invalid wrapper key"; break } }
+                match wfk {
+                    "frame" => {
+                        if seen_frame { wrap_err = "duplicate wrapper frame"; break }
+                        seen_frame = true
+                        let fk = wf.value.kind() catch { std.json.Bad { .. } => { wrap_err = "invalid wrapper frame"; break } }
+                        if fk != .Str { wrap_err = "wrapper frame must be a string"; break }
+                        let fr = wf.value.as_str() catch { std.json.Bad { .. } => { wrap_err = "invalid wrapper frame"; break } }
+                        use_wrapper = true
+                        payload_str = fr
+                    }
+                    "sessionState" => {
+                        if seen_state { wrap_err = "duplicate wrapper sessionState"; break }
+                        seen_state = true
+                        let sk = wf.value.kind() catch { std.json.Bad { .. } => { wrap_err = "wrapper sessionState must be a string"; break } }
+                        if sk != .Str { wrap_err = "wrapper sessionState must be a string"; break }
+                        let st = wf.value.as_str() catch { std.json.Bad { .. } => { wrap_err = "wrapper sessionState must be a string"; break } }
                         let .Some(parsed_st) = parse_session_state_opt(st) else {
-                            write_result_json(
-                                make_error_result(.Created, "", "", 0u64, 1u64, .InvalidMessage { detail: "unknown wrapper sessionState: '$st'" }),
-                                mut out,
-                            )
-                            return
+                            wrap_err = "unknown wrapper sessionState: '$st'"
+                            break
                         }
                         init_state = parsed_st
                     }
-                    .Ok(.None) => {}
-                    .Err(_) => {
-                        write_result_json(
-                            make_error_result(.Created, "", "", 0u64, 1u64, .InvalidMessage { detail: "wrapper sessionState must be a string" }),
-                            mut out,
-                        )
-                        return
+                    "allowEval" => {
+                        if seen_ae { wrap_err = "duplicate wrapper allowEval"; break }
+                        seen_ae = true
+                        let ak = wf.value.kind() catch { std.json.Bad { .. } => { wrap_err = "wrapper allowEval must be a boolean"; break } }
+                        if ak != .Bool { wrap_err = "wrapper allowEval must be a boolean"; break }
+                        let b = wf.value.as_bool() catch { std.json.Bad { .. } => { wrap_err = "wrapper allowEval must be a boolean"; break } }
+                        allow_eval = b
                     }
+                    _ => {}
                 }
-                let ae_res = try cur.opt_field("allowEval")
-                match ae_res {
-                    .Ok(.Some(aec)) => {
-                        let ae_val = try aec.as_bool()
-                        match ae_val {
-                            .Ok(b) => { allow_eval = b }
-                            .Err(_) => {
-                                write_result_json(
-                                    make_error_result(init_state, "", "", 0u64, 1u64, .InvalidMessage { detail: "wrapper allowEval must be a boolean" }),
-                                    mut out,
-                                )
-                                return
-                            }
-                        }
-                    }
-                    .Ok(.None) => {}
-                    .Err(_) => {
-                        write_result_json(
-                            make_error_result(init_state, "", "", 0u64, 1u64, .InvalidMessage { detail: "invalid wrapper allowEval field" }),
-                            mut out,
-                        )
-                        return
-                    }
-                }
+            }
+            if !wrap_err.is_empty() && (use_wrapper || seen_frame || seen_state || seen_ae) {
+                write_result_json(
+                    make_error_result(.Created, "", "", 0u64, 1u64, .InvalidMessage { detail: wrap_err }),
+                    mut out,
+                )
+                return
             }
         }
     }

@@ -8,12 +8,15 @@ namespace blood_agui
 pub const VERSION: str = "0.1.0"
 pub const MAX_JSON_DEPTH: u64 = 32u64
 pub const MAX_PATCH_OPS: u64 = 256u64
+pub const MAX_DOM_NODES: u64 = 4096u64
+pub const MAX_STATE_BYTES: u64 = 262144u64
 
 @derive(Show, Eq)
 pub enum AguiError {
     BadJson { detail: str },
     DepthExceeded { max: u64 },
     TooManyOps { count: u64 },
+    StateSizeExceeded,
     InvalidPointer { pointer: str },
     MissingParent { pointer: str },
     PathNotFound { pointer: str },
@@ -31,6 +34,7 @@ pub fn agui_error_code(e: AguiError) -> str {
         .BadJson { .. } => "bad_json"
         .DepthExceeded { .. } => "depth_exceeded"
         .TooManyOps { .. } => "too_many_ops"
+        .StateSizeExceeded => "state_size_exceeded"
         .InvalidPointer { .. } => "invalid_pointer"
         .MissingParent { .. } => "missing_parent"
         .PathNotFound { .. } => "path_not_found"
@@ -49,6 +53,7 @@ pub fn agui_error_detail(e: AguiError) -> str {
         .BadJson { detail } => detail.clone()
         .DepthExceeded { max } => "JSON nesting exceeded depth limit $max"
         .TooManyOps { count } => "patch op count $count exceeds max $MAX_PATCH_OPS"
+        .StateSizeExceeded => "state exceeded limit (max $MAX_DOM_NODES nodes, $MAX_STATE_BYTES bytes)"
         .InvalidPointer { pointer } => "invalid RFC 6901 JSON Pointer: '$pointer'"
         .MissingParent { pointer } => "parent container missing for '$pointer'"
         .PathNotFound { pointer } => "target path not found: '$pointer'"
@@ -670,7 +675,8 @@ pub layer AllowListToolCap(allow_csv: str): ToolApprovalCap {
         let parts = allow_csv.split(",")
         let i: u64 = 0u64
         while i < parts.len() {
-            if parts[i].trim() == tool_name {
+            let entry = parts[i].trim()
+            if !entry.is_empty() && entry == tool_name {
                 return true
             }
             i += 1u64
@@ -687,10 +693,13 @@ pub layer ReadOnlyPatchCap: StatePatchCap {
     fn allow_patch_path(op: str, _pointer: str) -> bool { op == "test" }
 }
 
-/// Non-escalation patch guard: `test` is read-only and allowed everywhere;
+/// Allowlist prefix patch guard: `test` is read-only and allowed everywhere;
 /// mutating ops (`add`/`remove`/`replace`/`move`/`copy`) MUST match one of
-/// the comma-separated pointer prefixes AND may never target `/__proto__`,
-/// `/role`, `/auth`, or `/permissions` unless explicitly listed.
+/// the comma-separated pointer prefixes exactly (`pointer == p`) or as a
+/// descendant (`pointer.starts_with("$p/")`). An empty or whitespace-only
+/// `prefixes_csv` denies all mutating ops. Callers must exclude sensitive
+/// prefixes (such as `/__proto__`, `/role`, `/auth`, or `/permissions`) from
+/// `prefixes_csv`.
 pub layer PrefixAllowPatchCap(prefixes_csv: str): StatePatchCap {
     fn allow_patch_path(op: str, pointer: str) -> bool {
         if op == "test" {
@@ -794,6 +803,155 @@ priv fn parse_patch_ops(ops_val: JsonVal) -> Vec<PatchOp> fails { AguiError } {
     out
 }
 
+priv fn json_str_escaped_bytes(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 2u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 34u8 || ch == 92u8 || ch == 8u8 || ch == 12u8 || ch == 10u8 || ch == 13u8 || ch == 9u8 {
+            n += 2u64
+        } else if ch < 32u8 {
+            n += 6u64
+        } else {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn measure_dom_bounded(v: JsonVal, depth: u64, nodes_in: u64, bytes_in: u64, max_nodes: u64, max_bytes: u64) -> (u64, u64, bool) {
+    if depth > MAX_JSON_DEPTH || nodes_in >= max_nodes {
+        return (nodes_in, bytes_in, false)
+    }
+    let nodes = nodes_in + 1u64
+    let bytes = bytes_in
+    match v {
+        .Null => {
+            if max_bytes - bytes < 4u64 { return (nodes, bytes, false) }
+            (nodes, bytes + 4u64, true)
+        }
+        .Bool(b) => {
+            let add_b: u64 = if b { 4u64 } else { 5u64 }
+            if max_bytes - bytes < add_b { return (nodes, bytes, false) }
+            (nodes, bytes + add_b, true)
+        }
+        .Num(s) => {
+            let add_b = s.len()
+            if max_bytes - bytes < add_b { return (nodes, bytes, false) }
+            (nodes, bytes + add_b, true)
+        }
+        .Str(s) => {
+            let add_b = json_str_escaped_bytes(s)
+            if max_bytes - bytes < add_b { return (nodes, bytes, false) }
+            (nodes, bytes + add_b, true)
+        }
+        .Arr(xs) => {
+            if max_bytes - bytes < 2u64 { return (nodes, bytes, false) }
+            let cur_b = bytes + 2u64
+            let cur_n = nodes
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 {
+                    if max_bytes - cur_b < 1u64 { return (cur_n, cur_b, false) }
+                    cur_b += 1u64
+                }
+                let (nn, nb, ok) = measure_dom_bounded(xs[i], depth + 1u64, cur_n, cur_b, max_nodes, max_bytes)
+                if !ok { return (nn, nb, false) }
+                cur_n = nn
+                cur_b = nb
+                i += 1u64
+            }
+            (cur_n, cur_b, true)
+        }
+        .Obj(ms) => {
+            if max_bytes - bytes < 2u64 { return (nodes, bytes, false) }
+            let cur_b = bytes + 2u64
+            let cur_n = nodes
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if i > 0u64 {
+                    if max_bytes - cur_b < 1u64 { return (cur_n, cur_b, false) }
+                    cur_b += 1u64
+                }
+                let klen = json_str_escaped_bytes(ms[i].key)
+                if max_bytes - cur_b < klen + 1u64 { return (cur_n, cur_b, false) }
+                cur_b += klen + 1u64
+                let (nn, nb, ok) = measure_dom_bounded(ms[i].val, depth + 1u64, cur_n, cur_b, max_nodes, max_bytes)
+                if !ok { return (nn, nb, false) }
+                cur_n = nn
+                cur_b = nb
+                i += 1u64
+            }
+            (cur_n, cur_b, true)
+        }
+    }
+}
+
+priv fn ensure_dom_budget(v: JsonVal) -> (u64, u64) fails { AguiError } {
+    let (n, b, ok) = measure_dom_bounded(v, 0u64, 0u64, 0u64, MAX_DOM_NODES, MAX_STATE_BYTES)
+    if !ok {
+        fail .StateSizeExceeded
+    }
+    (n, b)
+}
+
+priv fn find_existing_obj_target(doc: JsonVal, path_toks: [str]) -> Option<JsonVal> {
+    if path_toks.len() == 0u64 {
+        return .None
+    }
+    let cur = clone_val(doc)
+    let i: u64 = 0u64
+    while i + 1u64 < path_toks.len() {
+        let tok = path_toks[i]
+        cur = match cur {
+            .Obj(ms) => match obj_get_val(ms.view_of(), tok) {
+                .Some(next_v) => next_v
+                .None => return .None
+            }
+            .Arr(xs) => {
+                let idx = parse_array_index(tok, "") catch {
+                    AguiError.InvalidPointer { .. } | AguiError.BadJson { .. } | AguiError.DepthExceeded { .. } |
+                    AguiError.TooManyOps { .. } | AguiError.StateSizeExceeded | AguiError.MissingParent { .. } |
+                    AguiError.PathNotFound { .. } | AguiError.IndexOutOfBounds { .. } | AguiError.TestFailed { .. } |
+                    AguiError.InvalidOp { .. } | AguiError.MissingField { .. } | AguiError.SelfChildMove { .. } |
+                    AguiError.CapabilityDenied { .. } | AguiError.InvalidEvent { .. } => return .None
+                }
+                if idx >= xs.len() { return .None }
+                clone_val(xs[idx])
+            }
+            _ => return .None
+        }
+        i += 1u64
+    }
+    match cur {
+        .Obj(ms) => obj_get_val(ms.view_of(), path_toks[path_toks.len() - 1u64])
+        _ => .None
+    }
+}
+
+priv fn ensure_combined_budget(doc: JsonVal, extra: JsonVal, path_toks: [str]) fails { AguiError } {
+    if path_toks.len() == 0u64 {
+        let _ = ensure_dom_budget(extra)?
+        return
+    }
+    let (dn, db) = ensure_dom_budget(doc)?
+    let (en, eb) = ensure_dom_budget(extra)?
+    let base_n = dn
+    let base_b = db
+    if find_existing_obj_target(doc, path_toks) is .Some(old_v) {
+        let (on, ob, ook) = measure_dom_bounded(old_v, 0u64, 0u64, 0u64, MAX_DOM_NODES, MAX_STATE_BYTES)
+        if ook {
+            base_n = if dn > on { dn - on } else { 0u64 }
+            base_b = if db > ob { db - ob } else { 0u64 }
+        }
+    }
+    if base_n > MAX_DOM_NODES - en || base_b > MAX_STATE_BYTES - eb {
+        fail .StateSizeExceeded
+    }
+}
+
 priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatchCap } fails { AguiError } {
     if !StatePatchCap.allow_patch_path(op.op, op.path) {
         fail .CapabilityDenied { cap: "StatePatchCap", detail: "${op.op} ${op.path}" }
@@ -807,7 +965,10 @@ priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatch
             if !op.has_value {
                 fail .MissingField { field: "value" }
             }
-            add_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+            ensure_combined_budget(doc, op.value, path_toks.view_of())?
+            let next_doc = add_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+            let _ = ensure_dom_budget(next_doc)?
+            next_doc
         }
         "remove" => {
             let (next_doc, _rem) = remove_at(doc, path_toks.view_of(), 0u64, op.path)?
@@ -817,7 +978,9 @@ priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatch
             if !op.has_value {
                 fail .MissingField { field: "value" }
             }
-            replace_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+            let next_doc = replace_at(doc, path_toks.view_of(), 0u64, op.value, op.path)?
+            let _ = ensure_dom_budget(next_doc)?
+            next_doc
         }
         "move" => {
             let from_toks = parse_json_pointer(op.from)?
@@ -825,7 +988,9 @@ priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatch
                 fail .SelfChildMove { from: op.from.clone(), path: op.path.clone() }
             }
             let (after_rem, moved_val) = remove_at(doc, from_toks.view_of(), 0u64, op.from)?
-            add_at(after_rem, path_toks.view_of(), 0u64, moved_val, op.path)?
+            let next_doc = add_at(after_rem, path_toks.view_of(), 0u64, moved_val, op.path)?
+            let _ = ensure_dom_budget(next_doc)?
+            next_doc
         }
         "copy" => {
             if !StatePatchCap.allow_patch_path("copy", op.from) {
@@ -833,7 +998,10 @@ priv fn apply_single_op(doc: JsonVal, op: PatchOp) -> JsonVal needs { StatePatch
             }
             let from_toks = parse_json_pointer(op.from)?
             let copied = get_at(doc, from_toks.view_of(), 0u64, op.from)?
-            add_at(doc, path_toks.view_of(), 0u64, copied, op.path)?
+            ensure_combined_budget(doc, copied, path_toks.view_of())?
+            let next_doc = add_at(doc, path_toks.view_of(), 0u64, copied, op.path)?
+            let _ = ensure_dom_budget(next_doc)?
+            next_doc
         }
         "test" => {
             if !op.has_value {
@@ -861,6 +1029,19 @@ pub fn apply_patch_atomic(original: JsonVal, ops: [PatchOp]) -> PatchResult need
             failed_op_index: 0u64,
             error_code: "too_many_ops",
             error_detail: "patch exceeded max op limit $MAX_PATCH_OPS",
+            state: clone_val(original),
+        }
+    }
+    let (_, _, orig_ok) = measure_dom_bounded(original, 0u64, 0u64, 0u64, MAX_DOM_NODES, MAX_STATE_BYTES)
+    if !orig_ok {
+        return PatchResult {
+            ok: false,
+            rolled_back: true,
+            applied_ops: 0u64,
+            has_failed_index: true,
+            failed_op_index: 0u64,
+            error_code: "state_size_exceeded",
+            error_detail: "state exceeded limit (max $MAX_DOM_NODES nodes, $MAX_STATE_BYTES bytes)",
             state: clone_val(original),
         }
     }
@@ -1053,7 +1234,7 @@ pub fn reduce_agui_events(
                     denied.push(tname)
                 }
             }
-            "TOOL_CALL_ARGS" | "TOOL_CALL_END" => { let _ = 0u64 }
+            "TOOL_CALL_ARGS" | "TOOL_CALL_END" | "TOOL_CALL_RESULT" => { let _ = 0u64 }
             "STATE_SNAPSHOT" => {
                 if obj_get_val(ms.view_of(), "snapshot") is .Some(snap) {
                     if !StatePatchCap.allow_patch_path("replace", "") {
@@ -1061,6 +1242,15 @@ pub fn reduce_agui_events(
                             ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
                             run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
                             error_code: "capability_denied", error_detail: "StatePatchCap denied root STATE_SNAPSHOT",
+                            has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
+                        }
+                    }
+                    let (_, _, snap_ok) = measure_dom_bounded(snap, 0u64, 0u64, 0u64, MAX_DOM_NODES, MAX_STATE_BYTES)
+                    if !snap_ok {
+                        return AguiStreamReport {
+                            ok: false, rolled_back: true, events_processed: processed, applied_ops: 0u64,
+                            run_status: "error", transcript, approved_tools: approved, denied_tools: denied,
+                            error_code: "state_size_exceeded", error_detail: "state exceeded limit (max $MAX_DOM_NODES nodes, $MAX_STATE_BYTES bytes)",
                             has_failed_index: true, failed_op_index: i, state: clone_val(initial_state),
                         }
                     }
@@ -1203,34 +1393,64 @@ pub fn agui_reduce_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         return
     }
     let init_state = obj_get_val(ms.view_of(), "state") ?? .Obj([])
+    let has_prefixes = false
     let prefixes = ""
     if obj_get_val(ms.view_of(), "allowedPrefixes") is .Some(pv_opt) {
-        if pv_opt is .Str(ps) {
-            prefixes = ps.clone()
-        } else {
-            let r = AguiStreamReport {
-                ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
-                run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
-                error_code: "bad_json", error_detail: "allowedPrefixes must be a string",
-                has_failed_index: false, failed_op_index: 0u64, state: init_state,
+        has_prefixes = true
+        match pv_opt {
+            .Str(ps) => { prefixes = ps.clone() }
+            .Arr(arr) => {
+                if arr.len() > 0u64 {
+                    let r = AguiStreamReport {
+                        ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                        run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                        error_code: "bad_json", error_detail: "allowedPrefixes must be a string",
+                        has_failed_index: false, failed_op_index: 0u64, state: init_state,
+                    }
+                    write_agui_report(r, mut out)
+                    return
+                }
             }
-            write_agui_report(r, mut out)
-            return
+            _ => {
+                let r = AguiStreamReport {
+                    ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                    run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                    error_code: "bad_json", error_detail: "allowedPrefixes must be a string",
+                    has_failed_index: false, failed_op_index: 0u64, state: init_state,
+                }
+                write_agui_report(r, mut out)
+                return
+            }
         }
     }
+    let has_tools = false
     let tools_csv = ""
     if obj_get_val(ms.view_of(), "approvedTools") is .Some(tv_opt) {
-        if tv_opt is .Str(ts) {
-            tools_csv = ts.clone()
-        } else {
-            let r = AguiStreamReport {
-                ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
-                run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
-                error_code: "bad_json", error_detail: "approvedTools must be a string",
-                has_failed_index: false, failed_op_index: 0u64, state: init_state,
+        has_tools = true
+        match tv_opt {
+            .Str(ts) => { tools_csv = ts.clone() }
+            .Arr(arr) => {
+                if arr.len() > 0u64 {
+                    let r = AguiStreamReport {
+                        ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                        run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                        error_code: "bad_json", error_detail: "approvedTools must be a string",
+                        has_failed_index: false, failed_op_index: 0u64, state: init_state,
+                    }
+                    write_agui_report(r, mut out)
+                    return
+                }
             }
-            write_agui_report(r, mut out)
-            return
+            _ => {
+                let r = AguiStreamReport {
+                    ok: false, rolled_back: true, events_processed: 0u64, applied_ops: 0u64,
+                    run_status: "error", transcript: "", approved_tools: [], denied_tools: [],
+                    error_code: "bad_json", error_detail: "approvedTools must be a string",
+                    has_failed_index: false, failed_op_index: 0u64, state: init_state,
+                }
+                write_agui_report(r, mut out)
+                return
+            }
         }
     }
     let events: Vec<str> = []
@@ -1263,17 +1483,29 @@ pub fn agui_reduce_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         }
     }
 
-    let report = if !prefixes.is_empty() && !tools_csv.is_empty() {
-        provide { PrefixAllowPatchCap(prefixes), AllowListToolCap(tools_csv) } {
-            reduce_agui_events(init_state, events.view_of())
+    let report = if has_prefixes && has_tools {
+        if tools_csv.is_empty() {
+            provide { PrefixAllowPatchCap(prefixes), DenyAllToolCap } {
+                reduce_agui_events(init_state, events.view_of())
+            }
+        } else {
+            provide { PrefixAllowPatchCap(prefixes), AllowListToolCap(tools_csv) } {
+                reduce_agui_events(init_state, events.view_of())
+            }
         }
-    } else if !prefixes.is_empty() {
+    } else if has_prefixes {
         provide { PrefixAllowPatchCap(prefixes), AllowAllToolCap } {
             reduce_agui_events(init_state, events.view_of())
         }
-    } else if !tools_csv.is_empty() {
-        provide { AllowAllPatchCap, AllowListToolCap(tools_csv) } {
-            reduce_agui_events(init_state, events.view_of())
+    } else if has_tools {
+        if tools_csv.is_empty() {
+            provide { AllowAllPatchCap, DenyAllToolCap } {
+                reduce_agui_events(init_state, events.view_of())
+            }
+        } else {
+            provide { AllowAllPatchCap, AllowListToolCap(tools_csv) } {
+                reduce_agui_events(init_state, events.view_of())
+            }
         }
     } else {
         provide { AllowAllPatchCap, AllowAllToolCap } {

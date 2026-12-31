@@ -126,11 +126,11 @@ pub layer StructuralSigCap: VerifySigCap {
     fn is_cryptographic() -> bool { false }
 }
 
-/// Fail-closed signature verifier rejecting all signatures.
+/// Fail-closed signature verifier rejecting all signatures (non-cryptographic deny-all stub).
 pub layer DenyAllSigCap: VerifySigCap {
     fn verify(_issuer: str, _payload: [u8], _signature: str) -> bool { false }
     fn mode_label() -> str { "deny_all" }
-    fn is_cryptographic() -> bool { true }
+    fn is_cryptographic() -> bool { false }
 }
 
 /// Structural signing helper matching `StructuralSigCap` (NON-CRYPTOGRAPHIC — testing/demo only).
@@ -542,46 +542,159 @@ pub fn verify_delegation_chain(
 // JSON Entrypoint (CLI / WASM)
 // ============================================================================
 
+priv fn str_in_seen(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_u64_strict_cursor(c: std.json.Cursor) -> u64 fails { UcanError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid number" } }
+    if k != .Number {
+        fail .BadJson { detail: "expected unsigned integer" }
+    }
+    let raw = c.raw() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid number" } }
+    if raw.len() == 0u64 {
+        fail .BadJson { detail: "empty number" }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail .BadJson { detail: "expected unsigned integer" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .BadJson { detail: "unsigned integer overflow" }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_str_strict_cursor(c: std.json.Cursor, field: str) -> str fails { UcanError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad $field field" } }
+    if k != .Str {
+        fail .BadJson { detail: "$field must be a string" }
+    }
+    c.as_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad $field field" } }
+}
+
+priv fn parse_bool_strict_cursor(c: std.json.Cursor, field: str) -> bool fails { UcanError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad $field field" } }
+    if k != .Bool {
+        fail .BadJson { detail: "$field must be boolean" }
+    }
+    c.as_bool() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad $field field" } }
+}
+
 priv fn parse_token_cursor(c: std.json.Cursor) -> UcanToken fails { UcanError } {
-    let version = (c.opt_str("version") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad version field" } }) ?? UCAN_SPEC_VERSION
-    let iss = (c.opt_str("iss") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad iss field" } }) ?? { fail .BadJson { detail: "missing iss" } }
-    let aud = (c.opt_str("aud") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad aud field" } }) ?? { fail .BadJson { detail: "missing aud" } }
-    let nbf = c.u64_or("nbf", 0u64) catch { std.json.Bad { .. } => fail .BadJson { detail: "bad nbf" } }
-    let exp = (c.opt_u64("exp") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad exp" } }) ?? { fail .BadJson { detail: "missing exp" } }
-    let nonce = (c.opt_str("nonce") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad nonce" } }) ?? ""
-    let sig = (c.opt_str("sig") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad sig" } }) ?? ""
+    let version = UCAN_SPEC_VERSION
+    let iss = ""
+    let has_iss = false
+    let aud = ""
+    let has_aud = false
+    let nbf: u64 = 0u64
+    let exp: u64 = 0u64
+    let has_exp = false
+    let nonce = ""
+    let sig = ""
     let caps: Vec<Capability> = []
-    let caps_cur = c.opt_field("caps") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad caps" } }
-    if caps_cur is .Some(arr) {
-        let it = arr
-        let idx: u64 = 0u64
-        while idx < 64u64 {
-            let elem = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap element" } }
-            let .Some(ec) = elem else { break }
-            let kind = ec.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap kind" } }
-            if kind == .Str {
-                let cs = ec.as_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap str" } }
-                caps.push(parse_cap(cs)?)
-            } else if kind == .Object {
-                let scheme = (ec.opt_str("scheme") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.scheme" } }) ?? ""
-                let action = (ec.opt_str("action") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.action" } }) ?? ""
-                let resource = (ec.opt_str("resource") catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap.resource" } }) ?? ""
-                if scheme.is_empty() || action.is_empty() || resource.is_empty() {
-                    fail .BadCapability { detail: "capability object requires scheme, action, resource" }
-                }
-                if scheme.contains(":") || action.contains(":") {
-                    fail .BadCapability { detail: "capability scheme and action must not contain ':'" }
-                }
-                if has_unsafe_path_bytes(resource) {
-                    fail .PathTraversal { resource: resource.clone() }
-                }
-                caps.push(Capability { scheme, action, resource })
-            } else {
-                fail .BadCapability { detail: "capability must be string or object" }
+    let seen: Vec<str> = []
+    let it_obj = c
+    loop {
+        let next_opt = it_obj.next_field() catch { std.json.Bad { .. } => fail .BadJson { detail: "malformed token field" } }
+        let .Some(f) = next_opt else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "invalid token key" } }
+        if str_in_seen(seen.view_of(), key) {
+            fail .BadJson { detail: "duplicate key in token: $key" }
+        }
+        seen.push(key.clone())
+        let vc = f.value
+        match key {
+            "version" => { version = parse_str_strict_cursor(vc, "version")? }
+            "iss" => {
+                iss = parse_str_strict_cursor(vc, "iss")?
+                has_iss = true
             }
-            idx += 1u64
+            "aud" => {
+                aud = parse_str_strict_cursor(vc, "aud")?
+                has_aud = true
+            }
+            "nbf" => { nbf = parse_u64_strict_cursor(vc)? }
+            "exp" => {
+                exp = parse_u64_strict_cursor(vc)?
+                has_exp = true
+            }
+            "nonce" => { nonce = parse_str_strict_cursor(vc, "nonce")? }
+            "sig" => { sig = parse_str_strict_cursor(vc, "sig")? }
+            "caps" => {
+                let ak = vc.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad caps" } }
+                if ak != .Array {
+                    fail .BadJson { detail: "caps must be an array" }
+                }
+                let it = vc
+                let idx: u64 = 0u64
+                loop {
+                    let elem = it.next_elem() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap element" } }
+                    let .Some(ec) = elem else { break }
+                    if idx >= 64u64 {
+                        fail .BadCapability { detail: "caps list exceeds maximum limit of 64" }
+                    }
+                    let kind = ec.kind() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap kind" } }
+                    if kind == .Str {
+                        let cs = ec.as_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap str" } }
+                        caps.push(parse_cap(cs)?)
+                    } else if kind == .Object {
+                        let scheme = ""
+                        let action = ""
+                        let resource = ""
+                        let cseen: Vec<str> = []
+                        let cit = ec
+                        loop {
+                            let cnext = cit.next_field() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap object" } }
+                            let .Some(cf) = cnext else { break }
+                            let ck = cf.key_str() catch { std.json.Bad { .. } => fail .BadJson { detail: "bad cap key" } }
+                            if str_in_seen(cseen.view_of(), ck) {
+                                fail .BadJson { detail: "duplicate key in capability object: $ck" }
+                            }
+                            cseen.push(ck.clone())
+                            match ck {
+                                "scheme" => { scheme = parse_str_strict_cursor(cf.value, "cap.scheme")? }
+                                "action" => { action = parse_str_strict_cursor(cf.value, "cap.action")? }
+                                "resource" => { resource = parse_str_strict_cursor(cf.value, "cap.resource")? }
+                                _ => {}
+                            }
+                        }
+                        if scheme.is_empty() || action.is_empty() || resource.is_empty() {
+                            fail .BadCapability { detail: "capability object requires scheme, action, resource" }
+                        }
+                        if scheme.contains(":") || action.contains(":") {
+                            fail .BadCapability { detail: "capability scheme and action must not contain ':'" }
+                        }
+                        if has_unsafe_path_bytes(resource) {
+                            fail .PathTraversal { resource: resource.clone() }
+                        }
+                        caps.push(Capability { scheme, action, resource })
+                    } else {
+                        fail .BadCapability { detail: "capability must be string or object" }
+                    }
+                    idx += 1u64
+                }
+            }
+            _ => {}
         }
     }
+    if !has_iss { fail .BadJson { detail: "missing iss" } }
+    if !has_aud { fail .BadJson { detail: "missing aud" } }
+    if !has_exp { fail .BadJson { detail: "missing exp" } }
     UcanToken { version, iss, aud, nbf, exp, nonce, caps, sig }
 }
 
@@ -641,75 +754,158 @@ pub fn ucan_verify_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
         return
     }
 
-    let now: u64 = match (try cur.opt_u64("now")) {
-        .Ok(.Some(n)) => n
-        .Ok(.None) => 1700000100u64
-        .Err(_) => {
-            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "now must be unsigned integer", mut out)
-            return
-        }
-    }
-    let auto_tag: bool = match (try cur.opt_field("autoTag")) {
-        .Ok(.Some(fc)) => match (try fc.as_bool()) {
-            .Ok(b) => b
-            .Err(_) => {
-                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "autoTag must be boolean", mut out)
-                return
-            }
-        }
-        .Ok(.None) => false
-        .Err(_) => {
-            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid autoTag field", mut out)
-            return
-        }
-    }
-    let deny_mode: bool = match (try cur.opt_field("denySignatures")) {
-        .Ok(.Some(fc)) => match (try fc.as_bool()) {
-            .Ok(b) => b
-            .Err(_) => {
-                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "denySignatures must be boolean", mut out)
-                return
-            }
-        }
-        .Ok(.None) => false
-        .Err(_) => {
-            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid denySignatures field", mut out)
-            return
-        }
-    }
+    let now: u64 = 1700000100u64
+    let auto_tag = false
+    let deny_mode = false
     let revoked: Vec<str> = []
-    if (cur.opt_field("revoked") catch { std.json.Bad { .. } => .None }) is .Some(rarr) {
-        let rit = rarr
-        let ridx: u64 = 0u64
-        while ridx < 128u64 {
-            let el = rit.next_elem() catch { std.json.Bad { .. } => .None }
-            let .Some(ec) = el else { break }
-            if (try ec.as_str()) is .Ok(rs) {
-                revoked.push(rs)
-            }
-            ridx += 1u64
-        }
-    }
-
     let chain: Vec<UcanToken> = []
-    let chain_cur = cur.opt_field("chain") catch { std.json.Bad { .. } => .None }
-    if chain_cur is .Some(carr) {
-        let cit = carr
-        let cidx: u64 = 0u64
-        while cidx < 32u64 {
-            let el = cit.next_elem() catch { std.json.Bad { .. } => .None }
-            let .Some(ec) = el else { break }
-            let tok = try { parse_token_cursor(ec)? } catch {
-                e => {
-                    write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
-                    return
+    let seen_root: Vec<str> = []
+    let root_it = cur
+    loop {
+        let next_opt = root_it.next_field() catch {
+            std.json.Bad { .. } => {
+                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed JSON field", mut out)
+                return
+            }
+        }
+        let .Some(f) = next_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => {
+                write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid field key", mut out)
+                return
+            }
+        }
+        if str_in_seen(seen_root.view_of(), key) {
+            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "duplicate key: $key", mut out)
+            return
+        }
+        seen_root.push(key.clone())
+        let vc = f.value
+        match key {
+            "now" => {
+                now = try { parse_u64_strict_cursor(vc)? } catch {
+                    e => {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
+                        return
+                    }
                 }
             }
-            if auto_tag && tok.sig.is_empty() {
-                tok.sig = structural_tag_token(tok)
+            "autoTag" => {
+                auto_tag = try { parse_bool_strict_cursor(vc, "autoTag")? } catch {
+                    e => {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
+                        return
+                    }
+                }
             }
-            chain.push(move tok)
-            cidx += 1u64
+            "denySignatures" => {
+                deny_mode = try { parse_bool_strict_cursor(vc, "denySignatures")? } catch {
+                    e => {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
+                        return
+                    }
+                }
+            }
+            "revoked" => {
+                let rk = vc.kind() catch {
+                    std.json.Bad { .. } => {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid revoked field", mut out)
+                        return
+                    }
+                }
+                if rk != .Array {
+                    write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "revoked must be an array of strings", mut out)
+                    return
+                }
+                let rit = vc
+                let ridx: u64 = 0u64
+                loop {
+                    let el = rit.next_elem() catch {
+                        std.json.Bad { .. } => {
+                            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed revoked entry", mut out)
+                            return
+                        }
+                    }
+                    let .Some(ec) = el else { break }
+                    if ridx >= 128u64 {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "revoked list exceeds maximum limit of 128", mut out)
+                        return
+                    }
+                    let ek = ec.kind() catch {
+                        std.json.Bad { .. } => {
+                            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "malformed revoked entry", mut out)
+                            return
+                        }
+                    }
+                    if ek != .Str {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "revoked entries must be strings", mut out)
+                        return
+                    }
+                    let rs = ec.as_str() catch {
+                        std.json.Bad { .. } => {
+                            write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "revoked entries must be strings", mut out)
+                            return
+                        }
+                    }
+                    revoked.push(rs)
+                    ridx += 1u64
+                }
+            }
+            "chain" => {
+                let ck = vc.kind() catch {
+                    std.json.Bad { .. } => {
+                        write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "invalid chain field", mut out)
+                        return
+                    }
+                }
+                if ck != .Array {
+                    write_ucan_result(false, 0u64, "structural_non_cryptographic", false, "bad_json", "chain must be an array", mut out)
+                    return
+                }
+                let cit = vc
+                let cidx: u64 = 0u64
+                loop {
+                    let el = cit.next_elem() catch {
+                        std.json.Bad { .. } => {
+                            write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, "bad_json", "malformed chain entry", mut out)
+                            return
+                        }
+                    }
+                    let .Some(ec) = el else { break }
+                    if cidx >= MAX_CHAIN_DEPTH {
+                        write_ucan_result(false, cidx + 1u64, "structural_non_cryptographic", false, "chain_too_deep", "chain depth exceeds maximum $MAX_CHAIN_DEPTH", mut out)
+                        return
+                    }
+                    let ek = ec.kind() catch {
+                        std.json.Bad { .. } => {
+                            write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, "bad_json", "malformed chain token", mut out)
+                            return
+                        }
+                    }
+                    if ek != .Object {
+                        write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, "bad_json", "chain token must be an object", mut out)
+                        return
+                    }
+                    let tok = try { parse_token_cursor(ec)? } catch {
+                        e => {
+                            write_ucan_result(false, chain.len(), "structural_non_cryptographic", false, ucan_error_code(e), ucan_error_detail(e), mut out)
+                            return
+                        }
+                    }
+                    chain.push(move tok)
+                    cidx += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    if auto_tag {
+        let ti: u64 = 0u64
+        while ti < chain.len() {
+            if chain[ti].sig.is_empty() {
+                chain[ti].sig = structural_tag_token(chain[ti])
+            }
+            ti += 1u64
         }
     }
 

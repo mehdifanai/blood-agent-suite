@@ -348,121 +348,230 @@ pub fn route_envelope(env: MeshEnvelope) -> RouteResult fails { MeshError } {
     }
 }
 
+priv fn parse_mesh_u64(c: std.json.Cursor, field: str) -> u64 fails { MeshError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadPayload { detail: "invalid $field field" } }
+    if k != .Number {
+        fail .BadPayload { detail: "$field must be unsigned integer" }
+    }
+    let raw = c.raw() catch { std.json.Bad { .. } => fail .BadPayload { detail: "invalid $field field" } }
+    if raw.len() == 0u64 {
+        fail .BadPayload { detail: "$field must be unsigned integer" }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail .BadPayload { detail: "$field must be unsigned integer" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .BadPayload { detail: "$field overflows u64" }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_mesh_str(c: std.json.Cursor, field: str) -> str fails { MeshError } {
+    let k = c.kind() catch { std.json.Bad { .. } => fail .BadPayload { detail: "invalid $field field" } }
+    if k != .Str {
+        fail .BadPayload { detail: "$field must be a string" }
+    }
+    c.as_str() catch { std.json.Bad { .. } => fail .BadPayload { detail: "invalid $field string" } }
+}
+
+priv fn write_mesh_err(mut out: std.bytes.Bytes, code: str, detail: str) {
+    out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, detail)
+    out.push_str("}}")
+}
+
 /// JSON entrypoint accepting:
 /// `{"from":"acp","to":"a2a","traceId":"tr-1","hops":0,"maxHops":6,"budget":100,"cost":5,"currentNode":"gw-1","visited":["edge-0"],"grantedCap":"fs:read:/repo/**","requiredCap":"fs:read:/repo/src/lib.blood","payload":{...}}`.
 pub fn agent_mesh_route_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     let cur = std.json.Cursor.new(input)
     let k = cur.kind() catch {
         std.json.Bad { .. } => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"malformed JSON\"}}")
+            write_mesh_err(mut out, "bad_payload", "malformed JSON")
             return
         }
     }
     if k != .Object {
-        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"expected JSON object\"}}")
+        write_mesh_err(mut out, "bad_payload", "expected JSON object")
         return
     }
     let chk = std.json.Cursor.new(input)
     chk.skip_value() catch {
         std.json.Bad { .. } => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"malformed JSON object\"}}")
+            write_mesh_err(mut out, "bad_payload", "malformed JSON object")
             return
         }
     }
     if !chk.at_end() {
-        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"trailing bytes\"}}")
+        write_mesh_err(mut out, "bad_payload", "trailing bytes")
         return
     }
 
-    let from_s = (cur.opt_str("from") catch { std.json.Bad { .. } => .None }) ?? ""
-    let to_s = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }) ?? ""
+    let from_s = ""
+    let to_s = ""
+    let has_payload = false
+    let payload_bytes: Vec<u8> = []
+    let trace_id = "trace-1"
+    let hops: u64 = 0u64
+    let max_hops: u64 = DEFAULT_MAX_HOPS
+    let budget: u64 = 100u64
+    let cost: u64 = 1u64
+    let current_node = ""
+    let granted_cap = ""
+    let required_cap = ""
+    let visited: Vec<str> = []
+    let seen: Vec<str> = []
+
+    let it_obj = cur
+    loop {
+        let next_opt = it_obj.next_field() catch {
+            std.json.Bad { .. } => {
+                write_mesh_err(mut out, "bad_payload", "malformed JSON field")
+                return
+            }
+        }
+        let .Some(f) = next_opt else { break }
+        let fk = f.key_str() catch {
+            std.json.Bad { .. } => {
+                write_mesh_err(mut out, "bad_payload", "invalid field key")
+                return
+            }
+        }
+        if str_in(seen.view_of(), fk) {
+            write_mesh_err(mut out, "bad_payload", "duplicate key: $fk")
+            return
+        }
+        seen.push(fk.clone())
+        let vc = f.value
+        match fk {
+            "from" => {
+                from_s = try { parse_mesh_str(vc, "from")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "to" => {
+                to_s = try { parse_mesh_str(vc, "to")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "payload" => {
+                has_payload = true
+                let pk = vc.kind() catch {
+                    std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "invalid payload field"); return }
+                }
+                if pk == .Str {
+                    let ps = vc.as_str() catch {
+                        std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "invalid payload string"); return }
+                    }
+                    payload_bytes = std.bytes.of_str(ps)
+                } else {
+                    let pr = vc.raw() catch {
+                        std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "invalid payload bytes"); return }
+                    }
+                    payload_bytes = pr.to_vec()
+                }
+            }
+            "traceId" => {
+                trace_id = try { parse_mesh_str(vc, "traceId")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "hops" => {
+                hops = try { parse_mesh_u64(vc, "hops")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "maxHops" => {
+                max_hops = try { parse_mesh_u64(vc, "maxHops")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "budget" => {
+                budget = try { parse_mesh_u64(vc, "budget")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "cost" => {
+                cost = try { parse_mesh_u64(vc, "cost")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "currentNode" => {
+                current_node = try { parse_mesh_str(vc, "currentNode")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "grantedCap" => {
+                granted_cap = try { parse_mesh_str(vc, "grantedCap")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "requiredCap" => {
+                required_cap = try { parse_mesh_str(vc, "requiredCap")? } catch {
+                    e => { write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e)); return }
+                }
+            }
+            "visited" => {
+                let vk = vc.kind() catch {
+                    std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "invalid visited field"); return }
+                }
+                if vk != .Array {
+                    write_mesh_err(mut out, "bad_payload", "visited must be an array of strings")
+                    return
+                }
+                let it = vc
+                let vi: u64 = 0u64
+                loop {
+                    let el = it.next_elem() catch {
+                        std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "malformed visited entry"); return }
+                    }
+                    let .Some(ec) = el else { break }
+                    if vi >= 64u64 {
+                        write_mesh_err(mut out, "bad_payload", "visited list exceeds maximum limit of 64")
+                        return
+                    }
+                    let ek = ec.kind() catch {
+                        std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "malformed visited entry"); return }
+                    }
+                    if ek != .Str {
+                        write_mesh_err(mut out, "bad_payload", "visited entries must be strings")
+                        return
+                    }
+                    let vs = ec.as_str() catch {
+                        std.json.Bad { .. } => { write_mesh_err(mut out, "bad_payload", "visited entries must be strings"); return }
+                    }
+                    visited.push(vs)
+                    vi += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+
     let .Some(src_p) = parse_protocol(from_s) else {
-        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"unsupported_protocol\",\"detail\":\"invalid source protocol\"}}")
+        write_mesh_err(mut out, "unsupported_protocol", "invalid source protocol")
         return
     }
     let .Some(dst_p) = parse_protocol(to_s) else {
-        out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"unsupported_protocol\",\"detail\":\"invalid target protocol\"}}")
+        write_mesh_err(mut out, "unsupported_protocol", "invalid target protocol")
         return
     }
-    let payload_bytes: Vec<u8> = if (cur.opt_field("payload") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
-        let pk = pc.kind() catch { std.json.Bad { .. } => .Null }
-        if pk == .Str {
-            let ps = pc.as_str() catch {
-                std.json.Bad { .. } => {
-                    out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"invalid payload string\"}}")
-                    return
-                }
-            }
-            std.bytes.of_str(ps)
-        } else {
-            let pr = pc.raw() catch {
-                std.json.Bad { .. } => {
-                    out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"invalid payload bytes\"}}")
-                    return
-                }
-            }
-            pr.to_vec()
-        }
-    } else {
-        std.bytes.of_str("{}")
+    if !has_payload {
+        payload_bytes = std.bytes.of_str("{}")
     }
     let (kind, msg_id, txt, tool_name) = try { extract_canonical_fields(src_p, payload_bytes.view_of())? } catch {
         e => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":")
-            std.json.push_str(mut out, mesh_error_code(e))
-            out.push_str(",\"detail\":")
-            std.json.push_str(mut out, mesh_error_detail(e))
-            out.push_str("}}")
+            write_mesh_err(mut out, mesh_error_code(e), mesh_error_detail(e))
             return
-        }
-    }
-    let trace_id = (cur.opt_str("traceId") catch { std.json.Bad { .. } => .None }) ?? "trace-1"
-    let hops: u64 = match (try cur.opt_u64("hops")) {
-        .Ok(.Some(v)) => v
-        .Ok(.None) => 0u64
-        .Err(_) => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"hops must be unsigned integer\"}}")
-            return
-        }
-    }
-    let max_hops: u64 = match (try cur.opt_u64("maxHops")) {
-        .Ok(.Some(v)) => v
-        .Ok(.None) => DEFAULT_MAX_HOPS
-        .Err(_) => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"maxHops must be unsigned integer\"}}")
-            return
-        }
-    }
-    let budget: u64 = match (try cur.opt_u64("budget")) {
-        .Ok(.Some(v)) => v
-        .Ok(.None) => 100u64
-        .Err(_) => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"budget must be unsigned integer\"}}")
-            return
-        }
-    }
-    let cost: u64 = match (try cur.opt_u64("cost")) {
-        .Ok(.Some(v)) => v
-        .Ok(.None) => 1u64
-        .Err(_) => {
-            out.push_str("{\"protocol\":\"agent-mesh\",\"ok\":false,\"error\":{\"code\":\"bad_payload\",\"detail\":\"cost must be unsigned integer\"}}")
-            return
-        }
-    }
-    let current_node = (cur.opt_str("currentNode") catch { std.json.Bad { .. } => .None }) ?? ""
-    let granted_cap = (cur.opt_str("grantedCap") catch { std.json.Bad { .. } => .None }) ?? ""
-    let required_cap = (cur.opt_str("requiredCap") catch { std.json.Bad { .. } => .None }) ?? ""
-    let visited: Vec<str> = []
-    if (cur.opt_field("visited") catch { std.json.Bad { .. } => .None }) is .Some(varr) {
-        let it = varr
-        let vi: u64 = 0u64
-        while vi < 64u64 {
-            let el = it.next_elem() catch { std.json.Bad { .. } => .None }
-            let .Some(ec) = el else { break }
-            if (try ec.as_str()) is .Ok(vs) {
-                visited.push(vs)
-            }
-            vi += 1u64
         }
     }
 

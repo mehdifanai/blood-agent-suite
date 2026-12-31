@@ -145,3 +145,90 @@ test "intoto_dedupes_signatures_validates_dep_sha256_and_policy_types" {
     assert intoto_verify_json(bad_min).contains("\"code\":\"bad_json\"")
 }
 
+test "intoto_p1_artifact_type_tlog_limit_payload_type_and_deny_metadata" {
+    provide { DenyAllSigCap, DenyAllLogCap } {
+        assert !VerifySigCap.is_cryptographic()
+        assert !TransparencyLogCap.is_cryptographic()
+    }
+
+    let real_sha = sha256_hex("good-artifact")
+    let stmt_s = sample_statement(real_sha)
+    let ptype = "application/vnd.in-toto+json"
+    let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+    let sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+
+    // 1. Wrong-type artifactText fails closed
+    let art_num = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":123,\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let r_num = intoto_verify_json(art_num)
+    assert r_num.contains("\"verified\":false")
+    assert r_num.contains("\"artifactChecked\":false")
+    assert r_num.contains("\"code\":\"bad_json\"")
+
+    let art_arr = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":[\"evil\"],\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    assert intoto_verify_json(art_arr).contains("\"verified\":false")
+
+    // 2. artifactChecked: true when artifactText is provided; false when absent
+    let with_art = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let r_with = intoto_verify_json(with_art)
+    assert r_with.contains("\"verified\":true") && r_with.contains("\"artifactChecked\":true")
+
+    let no_art = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let r_no = intoto_verify_json(no_art)
+    assert r_no.contains("\"verified\":true") && r_no.contains("\"artifactChecked\":false")
+
+    // 3. Reject >16 tlogEntries and non-numeric integratedTime
+    let tlog17 = std.bytes.Bytes.with_capacity(4096u64)
+    tlog17.push_str("{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[")
+    let ti: u64 = 0u64
+    while ti < 17u64 {
+        if ti > 0u64 { tlog17.push_byte(44u8) }
+        tlog17.push_str("{\"logId\":\"r$ti\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}")
+        ti += 1u64
+    }
+    tlog17.push_str("],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}")
+    let r_t17 = intoto_verify_json(tlog17.view_of())
+    assert r_t17.contains("\"verified\":false") && r_t17.contains("\"code\":\"bad_json\"")
+
+    let bad_ts = "{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":\"bad\",\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let r_bts = intoto_verify_json(bad_ts)
+    assert r_bts.contains("\"verified\":false") && r_bts.contains("\"code\":\"bad_json\"")
+
+    // 4. Reject non-in-toto payloadType (e.g. text/plain)
+    let plain_sig = structural_sig_b64("text/plain", std.bytes.of_str(stmt_s).view_of())
+    let plain_env = "{\"dsseEnvelope\":{\"payloadType\":\"text/plain\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$plain_sig\"}]},\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}],\"artifactText\":\"good-artifact\",\"policy\":{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}}"
+    let r_plain = intoto_verify_json(plain_env)
+    assert r_plain.contains("\"verified\":false") && r_plain.contains("\"code\":\"bad_payload_type\"")
+}
+
+test "intoto_p1_null_fields_and_duplicate_key_smuggling" {
+    let real_sha = sha256_hex(std.bytes.of_str("good-artifact").view_of())
+    let stmt_s = sample_statement(real_sha)
+    let b64 = std.enc.base64_str(std.bytes.of_str(stmt_s).view_of(), .Standard)
+    let ptype = "application/vnd.in-toto+json"
+    let sig = structural_sig_b64(ptype, std.bytes.of_str(stmt_s).view_of())
+    let env = "{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]}"
+    let pol = "{\"allowedBuilders\":[\"https://github.com/actions/runner\"],\"allowedBuildTypes\":[\"https://slsa.dev/blood/build/v1\"],\"requireTlog\":true,\"minSignatures\":1}"
+    let tlog = "[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"bodySha256\":\"$real_sha\"}]"
+
+    let r_art_null = intoto_verify_json("{\"dsseEnvelope\":$env,\"artifactText\":null,\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_art_null.contains("\"verified\":false") && r_art_null.contains("\"artifactChecked\":false") && r_art_null.contains("\"code\":\"bad_json\"")
+
+    let r_tlog_null = intoto_verify_json("{\"dsseEnvelope\":$env,\"tlogEntries\":null,\"policy\":$pol}")
+    assert r_tlog_null.contains("\"verified\":false") && r_tlog_null.contains("\"code\":\"bad_json\"")
+
+    let r_pol_null = intoto_verify_json("{\"dsseEnvelope\":$env,\"tlogEntries\":$tlog,\"policy\":null}")
+    assert r_pol_null.contains("\"verified\":false") && r_pol_null.contains("\"code\":\"bad_json\"")
+
+    let r_sigs_null = intoto_verify_json("{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payload\":\"$b64\",\"signatures\":null},\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_sigs_null.contains("\"verified\":false") && r_sigs_null.contains("\"code\":\"bad_json\"")
+
+    let r_dup_pt = intoto_verify_json("{\"dsseEnvelope\":{\"payloadType\":\"$ptype\",\"payloadType\":\"text/plain\",\"payload\":\"$b64\",\"signatures\":[{\"keyid\":\"k1\",\"sig\":\"$sig\"}]},\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_dup_pt.contains("\"verified\":false") && r_dup_pt.contains("\"code\":\"bad_json\"")
+
+    let r_dup_art = intoto_verify_json("{\"dsseEnvelope\":$env,\"artifactText\":\"good-artifact\",\"artifactText\":\"evil\",\"tlogEntries\":$tlog,\"policy\":$pol}")
+    assert r_dup_art.contains("\"verified\":false") && r_dup_art.contains("\"code\":\"bad_json\"")
+
+    let r_dup_ts = intoto_verify_json("{\"dsseEnvelope\":$env,\"tlogEntries\":[{\"logId\":\"r1\",\"integratedTime\":1700000000,\"integratedTime\":\"bad\",\"bodySha256\":\"$real_sha\"}],\"policy\":$pol}")
+    assert r_dup_ts.contains("\"verified\":false") && r_dup_ts.contains("\"code\":\"bad_json\"")
+}
+

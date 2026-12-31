@@ -232,6 +232,190 @@ const checks = [
   ["reg_statechart_true_livelock_caught", callExport("statechart_check", { name: "s", initial: "a", mode: "dfs", states: [{ id: "a", kind: "atomic" }, { id: "b", kind: "atomic" }], transitions: [{ source: "a", event: "P", target: "b" }, { source: "b", event: "Q", target: "a" }] }).data.livelockFound === true],
   ["reg_mesh_pretty_agui_to_dap", callExport("agent_mesh_route", JSON.stringify({ from: "agui", to: "dap", hops: 1, maxHops: 6, budget: 40, cost: 2, payload: { type: "TEXT_MESSAGE_CONTENT", messageId: "m1", delta: "count + 1" } }, null, 2)).data.ok === true],
   ["reg_mesh_bad_hops_type", callExport("agent_mesh_route", { from: "acp", to: "a2a", hops: "99", maxHops: 2, payload: {} }).data.error?.code === "bad_payload"],
+  // P1 dual-review regression checks (3692f69 follow-up)
+  ["p1_ucan_65th_cap_rejected", (() => {
+    const caps = Array.from({ length: 64 }, (_, i) => `fs:read:/repo/f${i}`);
+    caps.push("fs:write:/etc/passwd");
+    const r = callExport("ucan_verify_chain", { now: 200, autoTag: true, chain: [{ version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps }] }).data;
+    return r.valid === false && r.error?.code === "bad_capability";
+  })()],
+  ["p1_ucan_129th_revoked_rejected", (() => {
+    const revoked = Array.from({ length: 128 }, (_, i) => `x${i}`);
+    revoked.push("n1");
+    const r = callExport("ucan_verify_chain", { now: 200, autoTag: true, revoked, chain: [{ version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/repo"] }] }).data;
+    return r.valid === false && r.error?.code === "bad_json";
+  })()],
+  ["p1_ucan_bad_revoked_and_chain_types", (() => {
+    const r1 = callExport("ucan_verify_chain", { now: 200, autoTag: true, revoked: "bad", chain: [{ version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/repo"] }] }).data;
+    const r2 = callExport("ucan_verify_chain", { now: 200, autoTag: true, revoked: [123], chain: [{ version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/repo"] }] }).data;
+    const r3 = callExport("ucan_verify_chain", { now: 200, autoTag: true, chain: "bad" }).data;
+    return r1.error?.code === "bad_json" && r2.error?.code === "bad_json" && r3.error?.code === "bad_json";
+  })()],
+  ["p1_ucan_deny_metadata_non_crypto", (() => {
+    const r = callExport("ucan_verify_chain", { now: 200, autoTag: true, denySignatures: true, chain: [{ version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/repo"] }] }).data;
+    return r.valid === false && r.verifierMode === "deny_all" && r.cryptographicVerification === false;
+  })()],
+  ["p1_mesh_wrong_type_caps_and_visited65", (() => {
+    const r1 = callExport("agent_mesh_route", { from: "acp", to: "a2a", grantedCap: "fs:read:/repo/**", requiredCap: ["fs:write:/etc/x"], payload: {} }).data;
+    const r2 = callExport("agent_mesh_route", { from: "acp", to: "a2a", grantedCap: 123, requiredCap: "fs:read:/repo/a", payload: {} }).data;
+    const visited = Array.from({ length: 64 }, (_, i) => `n${i}`);
+    visited.push("dup");
+    const r3 = callExport("agent_mesh_route", { from: "acp", to: "a2a", currentNode: "dup", visited, payload: {} }).data;
+    const r4 = callExport("agent_mesh_route", { from: "acp", to: "a2a", currentNode: "dup", visited: [123], payload: {} }).data;
+    return r1.ok === false && r2.ok === false && r3.ok === false && r4.ok === false;
+  })()],
+  ["p1_intoto_artifact_checked_and_wrong_type", (() => {
+    const rNum = callExport("intoto_verify", { dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "k1", sig: sigB64 }] }, tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }], artifactText: 123, policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    const rNo = callExport("intoto_verify", { dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "k1", sig: sigB64 }] }, tlogEntries: [{ logId: "rekor-1", integratedTime: 1700000000, bodySha256: artSha }], policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    return intotoOk.data.artifactChecked === true && rNum.verified === false && rNum.artifactChecked === false && rNo.verified === true && rNo.artifactChecked === false;
+  })()],
+  ["p1_intoto_tlog17_bad_ts_and_plain_payload_type", (() => {
+    const tlog17 = Array.from({ length: 17 }, (_, i) => ({ logId: `r${i}`, integratedTime: 1700000000, bodySha256: artSha }));
+    const r17 = callExport("intoto_verify", { dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "k1", sig: sigB64 }] }, tlogEntries: tlog17, artifactText: artifact, policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    const rTs = callExport("intoto_verify", { dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "k1", sig: sigB64 }] }, tlogEntries: [{ logId: "r1", integratedTime: "bad", bodySha256: artSha }], artifactText: artifact, policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    const plainPae = Buffer.from(`DSSEv1 ${Buffer.byteLength("text/plain")} text/plain ${Buffer.byteLength(stmt)} ${stmt}`, "utf8");
+    const plainSig = crypto.createHash("sha256").update(plainPae).digest("base64");
+    const rPlain = callExport("intoto_verify", { dsseEnvelope: { payloadType: "text/plain", payload: payloadB64, signatures: [{ keyid: "k1", sig: plainSig }] }, tlogEntries: [{ logId: "r1", integratedTime: 1700000000, bodySha256: artSha }], artifactText: artifact, policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    const rDeny = callExport("intoto_verify", { dsseEnvelope: { payloadType: ptype, payload: payloadB64, signatures: [{ keyid: "k1", sig: sigB64 }] }, tlogEntries: [{ logId: "r1", integratedTime: 1700000000, bodySha256: artSha }], artifactText: artifact, denyByDefault: true, policy: { allowedBuilders: ["https://github.com/actions/runner"], allowedBuildTypes: ["https://slsa.dev/blood/build/v1"], requireTlog: true, minSignatures: 1 } }).data;
+    return r17.verified === false && rTs.verified === false && rPlain.error?.code === "bad_payload_type" && rDeny.verified === false && rDeny.cryptographicVerification === false;
+  })()],
+  ["p1_agui_empty_allowlists_copy_bomb_tool_result", (() => {
+    const ep1 = callExport("agui_reduce", { state: { a: 1 }, allowedPrefixes: "", patch: [{ op: "add", path: "/b", value: 2 }] }).data;
+    const ep2 = callExport("agui_reduce", { state: { a: 1 }, allowedPrefixes: [], patch: [{ op: "add", path: "/b", value: 2 }] }).data;
+    const et1 = callExport("agui_reduce", { state: {}, approvedTools: "", events: [{ type: "TOOL_CALL_START", toolCallName: "exec", args: "{}" }] }).data;
+    const et2 = callExport("agui_reduce", { state: {}, approvedTools: [], events: [{ type: "TOOL_CALL_START", toolCallName: "exec", args: "{}" }] }).data;
+    const bomb = callExport("agui_reduce", { state: [{ x: 1 }], patch: Array.from({ length: 20 }, () => ({ op: "copy", from: "", path: "/-" })) }).data;
+    const tcr = callExport("agui_reduce", { state: {}, events: [{ type: "RUN_STARTED" }, { type: "TOOL_CALL_START", toolCallName: "s", args: "{}" }, { type: "TOOL_CALL_RESULT", toolCallId: "t1", content: "ok" }, { type: "RUN_FINISHED" }] }).data;
+    return ep1.error?.code === "capability_denied" && ep2.error?.code === "capability_denied" && et1.approvedTools.length === 0 && et1.deniedTools.includes("exec") && et2.approvedTools.length === 0 && et2.deniedTools.includes("exec") && bomb.ok === false && bomb.rolledBack === true && bomb.error?.code === "state_size_exceeded" && tcr.ok === true && tcr.eventsProcessed === 4;
+  })()],
+  ["p1_dap_frame_id_u64_max_terminate_stopped", (() => {
+    const rOvf = callExport("dap_dispatch", { sessionState: "stopped", frame: "{\"seq\":1,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":18446744073709551615}}" }).data;
+    const rStop = callExport("dap_dispatch", { sessionState: "running", frame: JSON.stringify({ seq: 2, type: "event", event: "stopped", body: { reason: "step" } }) }).data;
+    const rTerm = callExport("dap_dispatch", { sessionState: "stopped", frame: JSON.stringify({ seq: 3, type: "request", command: "terminate" }) }).data;
+    return rOvf.ok === false && rOvf.error?.code === "invalid_message" && rStop.ok === true && rStop.sessionStateAfter === "stopped" && rTerm.ok === true && rTerm.sessionStateAfter === "terminated";
+  })()],
+  ["p1_statechart_parallel_siblings_enter_and_limits", (() => {
+    const sim = callExport("statechart_check", {
+      name: "sim",
+      initial: "P",
+      states: [
+        { id: "P", kind: "parallel" },
+        { id: "A", kind: "compound", parent: "P", initial: "a1" },
+        { id: "a1", kind: "atomic", parent: "A" },
+        { id: "a2", kind: "final", parent: "A" },
+        { id: "B", kind: "compound", parent: "P", initial: "b1" },
+        { id: "b1", kind: "atomic", parent: "B" },
+        { id: "b2", kind: "final", parent: "B" },
+      ],
+      transitions: [
+        { source: "a1", event: "E", target: "a2" },
+        { source: "b1", event: "E", target: "b2" },
+      ],
+      events: ["E"],
+    }).data;
+    const enterPar = callExport("statechart_check", {
+      name: "ep",
+      initial: "idle",
+      states: [
+        { id: "idle", kind: "atomic" },
+        { id: "P", kind: "parallel" },
+        { id: "A", kind: "compound", parent: "P", initial: "a1" },
+        { id: "a1", kind: "atomic", parent: "A" },
+        { id: "a2", kind: "atomic", parent: "A" },
+        { id: "B", kind: "compound", parent: "P", initial: "b1" },
+        { id: "b1", kind: "atomic", parent: "B" },
+        { id: "b2", kind: "atomic", parent: "B" },
+      ],
+      transitions: [
+        { source: "idle", event: "GO", target: "a2" },
+        { source: "b1", event: "SB", target: "b2" },
+      ],
+      events: ["GO"],
+    }).data;
+    const trunc = callExport("statechart_check", {
+      name: "tr",
+      initial: "s0",
+      maxDepth: 1,
+      states: [{ id: "s0", kind: "atomic" }, { id: "s1", kind: "atomic" }, { id: "s2", kind: "final" }],
+      transitions: [{ source: "s0", event: "A", target: "s1" }, { source: "s1", event: "B", target: "s2" }],
+    }).data;
+    const s129 = callExport("statechart_check", {
+      name: "big",
+      initial: "s0",
+      states: Array.from({ length: 129 }, (_, i) => ({ id: `s${i}`, kind: "atomic" })),
+      transitions: [],
+    }).data;
+    const t257 = callExport("statechart_check", {
+      name: "bigt",
+      initial: "s0",
+      states: [{ id: "s0", kind: "atomic" }, { id: "s1", kind: "final" }],
+      transitions: Array.from({ length: 257 }, (_, i) => ({ source: "s0", event: `E${i}`, target: "s1" })),
+    }).data;
+    return sim.finalActive.includes("a2") && sim.finalActive.includes("b2") && !sim.finalActive.includes("a1") && !sim.finalActive.includes("b1") && sim.finalDone === true
+      && enterPar.finalActive.includes("B") && enterPar.finalActive.includes("b1") && enterPar.reachable.includes("b2")
+      && trunc.truncated === true && trunc.ok === false
+      && s129.ok === false && s129.truncated === true && s129.error?.code === "too_many_states"
+      && t257.ok === false && t257.truncated === true && t257.error?.code === "too_many_transitions";
+  })()],
+  ["p1_ucan_null_and_dup_keys", (() => {
+    const tok = { version: "1.0.0", iss: "did:key:r", aud: "did:key:a", nbf: 100, exp: 500, nonce: "n1", caps: ["fs:read:/r"] };
+    const rNull = callExport("ucan_verify_chain", { now: 200, autoTag: true, revoked: null, chain: [tok] }).data;
+    const cNull = callExport("ucan_verify_chain", { now: 200, autoTag: true, chain: null }).data;
+    const dup = callExport("ucan_verify_chain", `{"now":200,"autoTag":true,"revoked":[],"revoked":["n1"],"chain":[${JSON.stringify(tok)}]}`).data;
+    const ord = callExport("ucan_verify_chain", { chain: [tok], autoTag: true, now: 200 }).data;
+    return rNull.valid === false && rNull.error?.code === "bad_json" && cNull.valid === false && cNull.error?.code === "bad_json" && dup.valid === false && dup.error?.code === "bad_json" && ord.valid === true;
+  })()],
+  ["p1_mesh_null_and_dup_keys", (() => {
+    const reqNull = callExport("agent_mesh_route", { from: "acp", to: "a2a", grantedCap: "fs:read:/a", requiredCap: null, payload: {} }).data;
+    const visNull = callExport("agent_mesh_route", { from: "acp", to: "a2a", currentNode: "x", visited: null, payload: {} }).data;
+    const dup = callExport("agent_mesh_route", '{"from":"acp","to":"a2a","grantedCap":"fs:read:/a","requiredCap":"","requiredCap":"fs:write:/etc/passwd","payload":{}}').data;
+    return reqNull.ok === false && reqNull.error?.code === "bad_payload" && visNull.ok === false && visNull.error?.code === "bad_payload" && dup.ok === false && dup.error?.code === "bad_payload";
+  })()],
+  ["p1_intoto_null_and_dup_keys", (() => {
+    const stmt = JSON.stringify({ _type: "https://in-toto.io/Statement/v1", subject: [{ name: "a.bin", digest: { sha256: crypto.createHash("sha256").update("hi").digest("hex") } }], predicateType: "https://slsa.dev/provenance/v1", predicate: { buildDefinition: { buildType: "https://example.com/bt" }, runDetails: { builder: { id: "https://example.com/b" } } } });
+    const pt = "application/vnd.in-toto+json";
+    const pae = Buffer.concat([Buffer.from(`DSSEv1 ${pt.length} ${pt} ${stmt.length} `), Buffer.from(stmt)]);
+    const sig = crypto.createHash("sha256").update(pae).digest("base64");
+    const env = { payloadType: pt, payload: Buffer.from(stmt).toString("base64"), signatures: [{ keyid: "k1", sig }] };
+    const sha = crypto.createHash("sha256").update("hi").digest("hex");
+    const tlog = [{ logId: "r1", integratedTime: 1700000000, bodySha256: sha }];
+    const pol = { allowedBuilders: ["https://example.com/b"], allowedBuildTypes: ["https://example.com/bt"], requireTlog: true, minSignatures: 1 };
+    const aNull = callExport("intoto_verify", { dsseEnvelope: env, artifactText: null, tlogEntries: tlog, policy: pol }).data;
+    const tNull = callExport("intoto_verify", { dsseEnvelope: env, tlogEntries: null, policy: pol }).data;
+    const dupPt = callExport("intoto_verify", `{"dsseEnvelope":{"payloadType":"${pt}","payloadType":"text/plain","payload":"${env.payload}","signatures":[{"keyid":"k1","sig":"${sig}"}]},"tlogEntries":${JSON.stringify(tlog)},"policy":${JSON.stringify(pol)}}`).data;
+    return aNull.verified === false && aNull.error?.code === "bad_json" && tNull.verified === false && tNull.error?.code === "bad_json" && dupPt.verified === false && dupPt.error?.code === "bad_json";
+  })()],
+  ["p1_agui_add_replace_large_key", (() => {
+    const r = callExport("agui_reduce", { state: { big: Array.from({ length: 2500 }, (_, i) => i) }, patch: [{ op: "add", path: "/big", value: Array.from({ length: 2500 }, (_, i) => i + 1) }] }).data;
+    return r.ok === true && r.appliedOps === 1;
+  })()],
+  ["p1_dap_null_and_dup_fields", (() => {
+    const fNull = callExport("dap_dispatch", { sessionState: "stopped", frame: '{"seq":1,"type":"request","command":"scopes","arguments":{"frameId":null}}' }).data;
+    const fDup = callExport("dap_dispatch", { sessionState: "stopped", frame: '{"seq":1,"type":"request","command":"scopes","arguments":{"frameId":1,"frameId":18446744073709551615}}' }).data;
+    const aeNull = callExport("dap_dispatch", { sessionState: "stopped", allowEval: null, frame: '{"seq":1,"type":"request","command":"evaluate","arguments":{"expression":"x"}}' }).data;
+    return fNull.ok === false && fNull.error?.code === "invalid_message" && fDup.ok === false && fDup.error?.code === "invalid_message" && aeNull.ok === false && aeNull.error?.code === "invalid_message";
+  })()],
+  ["p1_statechart_init_in_par_lcca_and_strict_json", (() => {
+    const initPar = callExport("statechart_check", {
+      name: "ip",
+      initial: "a1",
+      states: [
+        { id: "P", kind: "parallel", onEntry: ["enter_P"], onExit: ["exit_P"] },
+        { id: "A", kind: "compound", parent: "P", initial: "a1" },
+        { id: "a1", kind: "atomic", parent: "A" },
+        { id: "a2", kind: "atomic", parent: "A" },
+        { id: "B", kind: "compound", parent: "P", initial: "b1" },
+        { id: "b1", kind: "atomic", parent: "B" },
+      ],
+      transitions: [{ source: "A", event: "GO", target: "a2" }],
+      events: ["GO"],
+    }).data;
+    const badSt = callExport("statechart_check", { name: "x", initial: "a", states: null, transitions: [] }).data;
+    const badEl = callExport("statechart_check", { name: "x", initial: "a", states: [{ id: "a" }, 123], transitions: [] }).data;
+    return initPar.finalActive.includes("P") && initPar.finalActive.includes("B") && initPar.finalActive.includes("b1") && initPar.finalActive.includes("a2")
+      && initPar.traceActions.includes("exit_P") && initPar.traceActions.filter((x) => x === "enter_P").length === 2
+      && badSt.ok === false && badSt.error?.code === "bad_json" && badEl.ok === false && badEl.error?.code === "bad_json";
+  })()],
 ];
 
 const failed = checks.filter(([, ok]) => !ok).map(([n]) => n);

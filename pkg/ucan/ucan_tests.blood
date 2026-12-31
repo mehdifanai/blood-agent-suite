@@ -215,3 +215,91 @@ test "ucan_depth_exhausted_multicap_colon_confusion_ctrl_char_and_bad_now" {
     assert ucan_verify_json(deep.view_of()).contains("\"code\":\"chain_too_deep\"")
 }
 
+test "ucan_p1_list_limits_wrong_types_and_deny_metadata" {
+    // 1. DenyAllSigCap reports is_cryptographic() == false accurately
+    provide { DenyAllSigCap } {
+        assert !VerifySigCap.is_cryptographic()
+    }
+
+    // 2. 65th cap (escalation) MUST fail instead of being silently truncated
+    let caps65 = std.bytes.Bytes.with_capacity(2048u64)
+    caps65.push_str("{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[")
+    let ci: u64 = 0u64
+    while ci < 64u64 {
+        if ci > 0u64 { caps65.push_byte(44u8) }
+        caps65.push_str("\"fs:read:/repo/f$ci\"")
+        ci += 1u64
+    }
+    caps65.push_str(",\"fs:write:/etc/passwd\"]}]}")
+    let r_caps = ucan_verify_json(caps65.view_of())
+    assert r_caps.contains("\"valid\":false")
+    assert r_caps.contains("\"code\":\"bad_capability\"")
+
+    // 3. 129th revoked nonce MUST fail instead of being silently truncated
+    let rev129 = std.bytes.Bytes.with_capacity(2048u64)
+    rev129.push_str("{\"now\":200,\"autoTag\":true,\"revoked\":[")
+    let ri: u64 = 0u64
+    while ri < 128u64 {
+        if ri > 0u64 { rev129.push_byte(44u8) }
+        rev129.push_str("\"x$ri\"")
+        ri += 1u64
+    }
+    rev129.push_str(",\"n1\"],\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"]}]}")
+    let r_rev = ucan_verify_json(rev129.view_of())
+    assert r_rev.contains("\"valid\":false")
+    assert r_rev.contains("\"code\":\"bad_json\"")
+
+    // 4. Wrong-type revoked and non-string element MUST fail closed
+    let rev_str = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"revoked\":\"bad\",\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"]}]}")
+    assert rev_str.contains("\"valid\":false")
+    assert rev_str.contains("\"code\":\"bad_json\"")
+
+    let rev_elem = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"revoked\":[123],\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"]}]}")
+    assert rev_elem.contains("\"valid\":false")
+    assert rev_elem.contains("\"code\":\"bad_json\"")
+
+    // 5. Wrong-type chain MUST return bad_json, not empty_chain
+    let bad_chain = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":\"bad\"}")
+    assert bad_chain.contains("\"valid\":false")
+    assert bad_chain.contains("\"code\":\"bad_json\"")
+
+    let bad_chain_elem = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":[42]}")
+    assert bad_chain_elem.contains("\"valid\":false")
+    assert bad_chain_elem.contains("\"code\":\"bad_json\"")
+
+    // 6. Wrong-type caps MUST fail with bad_json
+    let bad_caps = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":\"fs:read:/repo\"}]}")
+    assert bad_caps.contains("\"valid\":false")
+    assert bad_caps.contains("\"code\":\"bad_json\"")
+}
+
+test "ucan_p1_null_fields_duplicate_keys_and_field_order" {
+    // JSON null must fail closed as bad_json (not be treated as absent via opt_field)
+    let tok = "{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"]}"
+    let r_rev_null = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"revoked\":null,\"chain\":[$tok]}")
+    assert r_rev_null.contains("\"valid\":false") && r_rev_null.contains("\"code\":\"bad_json\"")
+
+    let r_chain_null = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":null}")
+    assert r_chain_null.contains("\"valid\":false") && r_chain_null.contains("\"code\":\"bad_json\"")
+
+    let r_caps_null = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":null}]}")
+    assert r_caps_null.contains("\"valid\":false") && r_caps_null.contains("\"code\":\"bad_json\"")
+
+    let r_deny_null = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"denySignatures\":null,\"chain\":[$tok]}")
+    assert r_deny_null.contains("\"valid\":false") && r_deny_null.contains("\"code\":\"bad_json\"")
+
+    // Duplicate keys must be rejected (prevents smuggling second revoked/caps/chain)
+    let r_dup_rev = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"revoked\":[],\"revoked\":[\"n1\"],\"chain\":[$tok]}")
+    assert r_dup_rev.contains("\"valid\":false") && r_dup_rev.contains("\"code\":\"bad_json\"")
+
+    let r_dup_caps = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":[{\"version\":\"1.0.0\",\"iss\":\"did:key:r\",\"aud\":\"did:key:a\",\"nbf\":100,\"exp\":500,\"nonce\":\"n1\",\"caps\":[\"fs:read:/repo\"],\"caps\":[\"fs:write:/etc/passwd\"]}]}")
+    assert r_dup_caps.contains("\"valid\":false") && r_dup_caps.contains("\"code\":\"bad_json\"")
+
+    let r_dup_chain = ucan_verify_json("{\"now\":200,\"autoTag\":true,\"chain\":[$tok],\"chain\":\"bad\"}")
+    assert r_dup_chain.contains("\"valid\":false") && r_dup_chain.contains("\"code\":\"bad_json\"")
+
+    // Field-order independence: chain before autoTag: true
+    let r_order = ucan_verify_json("{\"chain\":[$tok],\"autoTag\":true,\"now\":200}")
+    assert r_order.contains("\"valid\":true")
+}
+

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>blood-agent-suite v0.1.0: 6-Package Zero-Import Blood WASM Studio</title>
   <meta name="description" content="Interactive zero-import WebAssembly studio for six pure-Blood (caps: []) agent, capability, statechart, and supply-chain packages: DAP 1.68, AG-UI/RFC 6902, UCAN v1, Statechart, in-toto/SLSA v1, and Agent Mesh.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -32,7 +32,7 @@
     <section class="hero" aria-labelledby="hero-heading">
       <h1 id="hero-heading">Six Pure-Blood Agent &amp; Verification Engines in Zero-Import WebAssembly</h1>
       <p class="lead">
-        Workspace bundle on Blood <code>v0.0.28</code> combining DAP 1.68 debugging, AG-UI atomic RFC 6902 state patching, UCAN v1 linear capability attenuation, hierarchical SCXML model checking, DSSE/in-toto/SLSA v1 provenance policy, and an ACP/A2A/AG-UI/DAP mesh loop guard inside one <code>111.2 KiB</code> Brotli WASM module with zero host imports.
+        Workspace bundle on Blood <code>v0.0.28</code> combining DAP 1.68 debugging, AG-UI atomic RFC 6902 state patching, UCAN v1 linear capability attenuation, hierarchical SCXML model checking, DSSE/in-toto/SLSA v1 provenance policy, and an ACP/A2A/AG-UI/DAP mesh loop guard inside one <code>124.4 KiB</code> Brotli WASM module with zero host imports.
       </p>
       <div class="status-strip" role="note" aria-label="Execution boundary and cryptographic verification notice">
         <span class="pill pill-ok" id="wasm-status">loading blood_agent_suite.wasm…</span>
@@ -114,7 +114,7 @@
             <tr>
               <td><code>blood_dap</code></td>
               <td><code>dap_dispatch</code></td>
-              <td>DAP 1.68 framer, 15 typed commands, no stepping before init or after terminate</td>
+              <td>DAP 1.68 framer, 16 typed commands, no stepping before init or after terminate</td>
               <td class="mono"><code>blood pkg add github:mehdifanai/blood-agent-suite@v0.1.0 --path pkg/dap</code></td>
             </tr>
             <tr>
@@ -158,7 +158,7 @@
         <button type="button" id="btn-live-bench" class="btn btn-secondary">Measure Live in Browser (200&times;)</button>
       </div>
       <p class="section-note">
-        Measured locally on <code>Windows x64</code> (<code>4,000</code> iterations per workload, 20 batched medians). Artifact sizes: <code>blood_agent_suite.wasm</code> <strong>344,175 B</strong> raw (<strong>139,757 B</strong> gzip, <strong>113,867 B</strong> Brotli, <code>0</code> imports); <code>agent_suite_cli.exe</code> <strong>836,608 B</strong>. Node.js and Python peer snippets are minimal baselines omitting full RFC 6901/6902 validation, path traversal/glob attenuation, deadlock/livelock analysis, and algebraic-effect dispatch.
+        Measured locally on <code>Windows x64</code> (<code>4,000</code> iterations per workload, 20 batched medians). Artifact sizes: <code>blood_agent_suite.wasm</code> <strong>415,995 B</strong> raw (<strong>160,364 B</strong> gzip, <strong>127,350 B</strong> Brotli, <code>0</code> imports); <code>agent_suite_cli.exe</code> <strong>1,051,136 B</strong>. Node.js and Python peer snippets are minimal baselines omitting full RFC 6901/6902 validation, path traversal/glob attenuation, deadlock/livelock analysis, and algebraic-effect dispatch.
       </p>
       <div class="live-bench-line" id="live-bench-out" aria-live="polite">Click “Measure Live in Browser” to time all 6 WASM exports directly in this tab.</div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="Measured benchmark table">
@@ -176,51 +176,51 @@
           <tbody>
             <tr>
               <td><code>dap</code></td>
-              <td class="mono tabular">3.67 &micro;s</td>
-              <td class="mono tabular">272,220</td>
-              <td class="mono tabular">4.91 ms</td>
-              <td class="mono tabular">0.89 &micro;s</td>
-              <td class="mono tabular">3.79 &micro;s</td>
+              <td class="mono tabular">3.74 &micro;s</td>
+              <td class="mono tabular">267,380</td>
+              <td class="mono tabular">5.35 ms</td>
+              <td class="mono tabular">0.87 &micro;s</td>
+              <td class="mono tabular">3.80 &micro;s</td>
             </tr>
             <tr>
               <td><code>agui</code></td>
-              <td class="mono tabular">8.12 &micro;s</td>
-              <td class="mono tabular">123,092</td>
-              <td class="mono tabular">5.05 ms</td>
+              <td class="mono tabular">8.54 &micro;s</td>
+              <td class="mono tabular">117,137</td>
+              <td class="mono tabular">5.38 ms</td>
               <td class="mono tabular">1.75 &micro;s</td>
-              <td class="mono tabular">4.47 &micro;s</td>
+              <td class="mono tabular">4.44 &micro;s</td>
             </tr>
             <tr>
               <td><code>ucan</code></td>
-              <td class="mono tabular">8.14 &micro;s</td>
-              <td class="mono tabular">122,835</td>
-              <td class="mono tabular">5.09 ms</td>
+              <td class="mono tabular">6.85 &micro;s</td>
+              <td class="mono tabular">145,900</td>
+              <td class="mono tabular">5.30 ms</td>
               <td class="mono tabular">0.63 &micro;s</td>
-              <td class="mono tabular">3.15 &micro;s</td>
+              <td class="mono tabular">3.17 &micro;s</td>
             </tr>
             <tr>
               <td><code>statechart</code></td>
-              <td class="mono tabular">8.00 &micro;s</td>
-              <td class="mono tabular">125,039</td>
-              <td class="mono tabular">5.22 ms</td>
-              <td class="mono tabular">0.82 &micro;s</td>
-              <td class="mono tabular">3.47 &micro;s</td>
+              <td class="mono tabular">8.18 &micro;s</td>
+              <td class="mono tabular">122,324</td>
+              <td class="mono tabular">5.09 ms</td>
+              <td class="mono tabular">0.81 &micro;s</td>
+              <td class="mono tabular">3.36 &micro;s</td>
             </tr>
             <tr>
               <td><code>intoto</code></td>
-              <td class="mono tabular">8.60 &micro;s</td>
-              <td class="mono tabular">116,225</td>
-              <td class="mono tabular">5.35 ms</td>
-              <td class="mono tabular">3.87 &micro;s</td>
-              <td class="mono tabular">7.09 &micro;s</td>
+              <td class="mono tabular">8.55 &micro;s</td>
+              <td class="mono tabular">116,925</td>
+              <td class="mono tabular">4.78 ms</td>
+              <td class="mono tabular">4.14 &micro;s</td>
+              <td class="mono tabular">7.03 &micro;s</td>
             </tr>
             <tr>
               <td><code>mesh</code></td>
-              <td class="mono tabular">5.85 &micro;s</td>
-              <td class="mono tabular">170,926</td>
-              <td class="mono tabular">5.12 ms</td>
-              <td class="mono tabular">0.66 &micro;s</td>
-              <td class="mono tabular">3.27 &micro;s</td>
+              <td class="mono tabular">5.05 &micro;s</td>
+              <td class="mono tabular">197,981</td>
+              <td class="mono tabular">5.13 ms</td>
+              <td class="mono tabular">0.68 &micro;s</td>
+              <td class="mono tabular">3.22 &micro;s</td>
             </tr>
           </tbody>
         </table>

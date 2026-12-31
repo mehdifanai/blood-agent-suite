@@ -104,3 +104,59 @@ test "mesh_pretty_printed_agui_dap_ws_and_bad_hop_type" {
     assert bad_hops.contains("\"ok\":false")
     assert bad_hops.contains("bad_payload")
 }
+
+test "mesh_p1_wrong_type_caps_and_visited_limit" {
+    let bad_req = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"grantedCap\":\"fs:read:/repo/**\",\"requiredCap\":[\"fs:write:/etc/x\"],\"payload\":{}}")
+    assert bad_req.contains("\"ok\":false")
+    assert bad_req.contains("bad_payload")
+
+    let bad_req_num = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"requiredCap\":123,\"payload\":{}}")
+    assert bad_req_num.contains("\"ok\":false")
+    assert bad_req_num.contains("bad_payload")
+
+    let bad_grant = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"grantedCap\":123,\"requiredCap\":\"fs:read:/repo/a\",\"payload\":{}}")
+    assert bad_grant.contains("\"ok\":false")
+    assert bad_grant.contains("bad_payload")
+
+    let bad_vis_type = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"n1\",\"visited\":\"n1\",\"payload\":{}}")
+    assert bad_vis_type.contains("\"ok\":false")
+    assert bad_vis_type.contains("bad_payload")
+
+    let bad_vis_elem = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"n1\",\"visited\":[123],\"payload\":{}}")
+    assert bad_vis_elem.contains("\"ok\":false")
+    assert bad_vis_elem.contains("bad_payload")
+
+    let vis65 = std.bytes.Bytes.with_capacity(1024u64)
+    vis65.push_str("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"target\",\"visited\":[")
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if i > 0u64 { vis65.push_byte(44u8) }
+        vis65.push_str("\"n$i\"")
+        i += 1u64
+    }
+    vis65.push_str(",\"target\"],\"payload\":{}}")
+    let r_vis = agent_mesh_route_json(vis65.view_of())
+    assert r_vis.contains("\"ok\":false")
+    assert r_vis.contains("bad_payload")
+}
+
+test "mesh_p1_null_fields_duplicate_keys_and_field_order" {
+    let r_req_null = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"grantedCap\":\"fs:read:/repo/**\",\"requiredCap\":null,\"payload\":{}}")
+    assert r_req_null.contains("\"ok\":false") && r_req_null.contains("bad_payload")
+
+    let r_grant_null = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"grantedCap\":null,\"requiredCap\":\"fs:read:/repo/a\",\"payload\":{}}")
+    assert r_grant_null.contains("\"ok\":false") && r_grant_null.contains("bad_payload")
+
+    let r_vis_null = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"n1\",\"visited\":null,\"payload\":{}}")
+    assert r_vis_null.contains("\"ok\":false") && r_vis_null.contains("bad_payload")
+
+    let r_dup_req = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"grantedCap\":\"fs:read:/repo/**\",\"requiredCap\":\"\",\"requiredCap\":\"fs:write:/etc/passwd\",\"payload\":{}}")
+    assert r_dup_req.contains("\"ok\":false") && r_dup_req.contains("bad_payload")
+
+    let r_dup_vis = agent_mesh_route_json("{\"from\":\"acp\",\"to\":\"a2a\",\"currentNode\":\"target\",\"visited\":[],\"visited\":[\"target\"],\"payload\":{}}")
+    assert r_dup_vis.contains("\"ok\":false") && r_dup_vis.contains("bad_payload")
+
+    // Field-order independence: payload before from/to
+    let r_order = agent_mesh_route_json("{\"payload\":{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}},\"to\":\"a2a\",\"from\":\"acp\"}")
+    assert r_order.contains("\"ok\":true") && r_order.contains("hi")
+}

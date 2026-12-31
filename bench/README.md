@@ -6,21 +6,21 @@ All numbers below were measured locally on **`Windows x64`** with Blood `v0.0.28
 
 | Artifact | Size |
 | --- | ---: |
-| `blood_agent_suite.wasm` (`--opt z --lto full`, `0` host imports, 6 exports) | `344,175 B` (`336.1 KiB`) raw |
-| `blood_agent_suite.wasm` (gzip level 9) | `139,757 B` (`136.5 KiB`) |
-| `blood_agent_suite.wasm` (Brotli) | `113,867 B` (`111.2 KiB`) |
-| `agent_suite_cli.exe` (`--release --opt 3 --lto full`, zero `std.os.Libc`) | `836,608 B` (`817.0 KiB`) |
+| `blood_agent_suite.wasm` (`--opt z --lto full`, `0` host imports, 6 exports) | `415,995 B` (`406.2 KiB`) raw |
+| `blood_agent_suite.wasm` (gzip level 9) | `160,364 B` (`156.6 KiB`) |
+| `blood_agent_suite.wasm` (Brotli) | `127,350 B` (`124.4 KiB`) |
+| `agent_suite_cli.exe` (`--release --opt 3 --lto full`, zero `std.os.Libc`) | `1,051,136 B` (`1,026.5 KiB`) |
 
 ## Latency & Throughput (`4,000` iters/workload, 20 batched medians)
 
 | Workload | Blood WASM (`--opt z`, in-process) | WASM ops/s | Blood Native CLI Spawn (cold, 15 runs) | Node.js `v24.24.0` (minimal peer) | Python `3.15.3` (minimal peer) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dap` | `3.67 µs` | `272,220` | `4.91 ms` | `0.89 µs` (`1,119,194/s`) | `3.79 µs` (`263,522/s`) |
-| `agui` | `8.12 µs` | `123,092` | `5.05 ms` | `1.75 µs` (`572,738/s`) | `4.47 µs` (`223,739/s`) |
-| `ucan` | `8.14 µs` | `122,835` | `5.09 ms` | `0.63 µs` (`1,589,825/s`) | `3.15 µs` (`317,259/s`) |
-| `statechart` | `8.00 µs` | `125,039` | `5.22 ms` | `0.82 µs` (`1,212,856/s`) | `3.47 µs` (`288,538/s`) |
-| `intoto` | `8.60 µs` | `116,225` | `5.35 ms` | `3.87 µs` (`258,164/s`) | `7.09 µs` (`141,113/s`) |
-| `mesh` | `5.85 µs` | `170,926` | `5.12 ms` | `0.66 µs` (`1,517,451/s`) | `3.27 µs` (`305,787/s`) |
+| `dap` | `3.74 µs` | `267,380` | `5.35 ms` | `0.87 µs` (`1,154,068/s`) | `3.80 µs` (`263,244/s`) |
+| `agui` | `8.54 µs` | `117,137` | `5.38 ms` | `1.75 µs` (`571,102/s`) | `4.44 µs` (`225,175/s`) |
+| `ucan` | `6.85 µs` | `145,900` | `5.30 ms` | `0.63 µs` (`1,586,043/s`) | `3.17 µs` (`315,956/s`) |
+| `statechart` | `8.18 µs` | `122,324` | `5.09 ms` | `0.81 µs` (`1,234,568/s`) | `3.36 µs` (`298,040/s`) |
+| `intoto` | `8.55 µs` | `116,925` | `4.78 ms` | `4.14 µs` (`241,633/s`) | `7.03 µs` (`142,248/s`) |
+| `mesh` | `5.05 µs` | `197,981` | `5.13 ms` | `0.68 µs` (`1,471,670/s`) | `3.22 µs` (`310,728/s`) |
 
 ### Methodology & Scope Disclosure
 

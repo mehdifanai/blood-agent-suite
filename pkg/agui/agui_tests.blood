@@ -163,3 +163,77 @@ test "agui_depth_limit_op_limit_ndjson_data_substr_int64_dup_keys_and_copy_guard
     assert bad_pfx.contains("bad_json")
 }
 
+test "agui_p1_empty_allowlists_copy_bomb_and_tool_call_result" {
+    // 1. Present-but-empty allowedPrefixes ("", []) denies all mutating ops (never AllowAllPatchCap)
+    let ep_str = agui_reduce_json("{\"state\":{\"a\":1},\"allowedPrefixes\":\"\",\"patch\":[{\"op\":\"add\",\"path\":\"/b\",\"value\":2}]}")
+    assert ep_str.contains("\"ok\":false") && ep_str.contains("\"code\":\"capability_denied\"") && ep_str.contains("\"rolledBack\":true")
+
+    let ep_arr = agui_reduce_json("{\"state\":{\"a\":1},\"allowedPrefixes\":[],\"patch\":[{\"op\":\"add\",\"path\":\"/b\",\"value\":2}]}")
+    assert ep_arr.contains("\"ok\":false") && ep_arr.contains("\"code\":\"capability_denied\"") && ep_arr.contains("\"rolledBack\":true")
+
+    // 2. Present-but-empty approvedTools ("", []) denies all tools (never AllowAllToolCap)
+    let et_str = agui_reduce_json("{\"state\":{},\"approvedTools\":\"\",\"events\":[{\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"exec_shell\",\"args\":\"{}\"}]}")
+    assert et_str.contains("\"ok\":true") && et_str.contains("\"approvedTools\":[]") && et_str.contains("\"deniedTools\":[\"exec_shell\"]")
+
+    let et_arr = agui_reduce_json("{\"state\":{},\"approvedTools\":[],\"events\":[{\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"exec_shell\",\"args\":\"{}\"}]}")
+    assert et_arr.contains("\"ok\":true") && et_arr.contains("\"approvedTools\":[]") && et_arr.contains("\"deniedTools\":[\"exec_shell\"]")
+
+    // 3. Whitespace/comma-only approvedTools does not approve empty tool name
+    let et_ws = agui_reduce_json("{\"state\":{},\"approvedTools\":\" , \",\"events\":[{\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"\",\"args\":\"{}\"}]}")
+    assert et_ws.contains("\"approvedTools\":[]") && et_ws.contains("\"deniedTools\":[\"\"]")
+
+    // 4. Exponential copy bomb (`copy` root to `/-`) hits state_size_exceeded cleanly with rollback
+    let bomb = std.bytes.Bytes.with_capacity(1024u64)
+    bomb.push_str("{\"state\":[{\"x\":1}],\"patch\":[")
+    let bi: u64 = 0u64
+    while bi < 20u64 {
+        if bi > 0u64 { bomb.push_byte(44u8) }
+        bomb.push_str("{\"op\":\"copy\",\"from\":\"\",\"path\":\"/-\"}")
+        bi += 1u64
+    }
+    bomb.push_str("]}")
+    let rbomb = agui_reduce_json(bomb.view_of())
+    assert rbomb.contains("\"ok\":false")
+    assert rbomb.contains("\"rolledBack\":true")
+    assert rbomb.contains("\"code\":\"state_size_exceeded\"")
+
+    // 5. Standard TOOL_CALL_RESULT event accepted
+    let tc_res = agui_reduce_json("{\"state\":{},\"events\":[{\"type\":\"RUN_STARTED\"},{\"type\":\"TOOL_CALL_START\",\"toolCallName\":\"search\",\"args\":\"{}\"},{\"type\":\"TOOL_CALL_RESULT\",\"messageId\":\"m1\",\"toolCallId\":\"tc1\",\"content\":\"ok\"},{\"type\":\"TOOL_CALL_END\",\"toolCallId\":\"tc1\"},{\"type\":\"RUN_FINISHED\"}]}")
+    assert tc_res.contains("\"ok\":true") && tc_res.contains("\"eventsProcessed\":5") && tc_res.contains("\"runStatus\":\"finished\"")
+}
+
+test "agui_p1_add_replace_existing_large_key_and_nested_copy_guard" {
+    // Replacing an existing 2500-node object key via `add` must succeed (not false-positive state_size_exceeded)
+    let buf = std.bytes.Bytes.with_capacity(24576u64)
+    buf.push_str("{\"state\":{\"big\":[")
+    let i: u64 = 0u64
+    while i < 2500u64 {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_u64(i)
+        i += 1u64
+    }
+    buf.push_str("]},\"patch\":[{\"op\":\"add\",\"path\":\"/big\",\"value\":[")
+    let j: u64 = 0u64
+    while j < 2500u64 {
+        if j > 0u64 { buf.push_byte(44u8) }
+        buf.push_u64(j + 1u64)
+        j += 1u64
+    }
+    buf.push_str("]}]}")
+    let r_rep = agui_reduce_json(buf.view_of())
+    assert r_rep.contains("\"ok\":true") && r_rep.contains("\"appliedOps\":1")
+
+    // Self-nesting copy bomb (`copy` root to `/a`) hits depth/size guard cleanly with rollback
+    let nest = std.bytes.Bytes.with_capacity(2048u64)
+    nest.push_str("{\"state\":{\"x\":1},\"patch\":[")
+    let k: u64 = 0u64
+    while k < 40u64 {
+        if k > 0u64 { nest.push_byte(44u8) }
+        nest.push_str("{\"op\":\"copy\",\"from\":\"\",\"path\":\"/a\"}")
+        k += 1u64
+    }
+    nest.push_str("]}")
+    let r_nest = agui_reduce_json(nest.view_of())
+    assert r_nest.contains("\"ok\":false") && r_nest.contains("\"rolledBack\":true") && r_nest.contains("\"code\":\"state_size_exceeded\"")
+}
+

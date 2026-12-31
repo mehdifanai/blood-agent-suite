@@ -175,3 +175,138 @@ test "statechart_escapable_cycle_not_livelock_history_key_and_paren_expr" {
     assert bad_ms.contains("bad_json")
 }
 
+test "statechart_p1_parallel_simultaneous_enter_siblings_and_limits" {
+    // 1. Event E fires transitions in BOTH sibling parallel regions simultaneously (a1,b1 -> a2,b2)
+    let par = Statechart {
+        name: "sim",
+        initial: "P",
+        states: [
+            StateNode { id: "P", kind: .Parallel, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "A", kind: .Compound, parent: "P", initial: "a1", on_entry: [], on_exit: [] },
+            StateNode { id: "a1", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "a2", kind: .Final, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "B", kind: .Compound, parent: "P", initial: "b1", on_entry: [], on_exit: [] },
+            StateNode { id: "b1", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "b2", kind: .Final, parent: "B", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "a1", event: "E", target: "a2", guard: "", actions: ["act_a"] },
+            Transition { source: "b1", event: "E", target: "b2", guard: "", actions: ["act_b"] },
+        ],
+    }
+    let (p0, _) = initial_config(par, [])
+    let p1 = step_statechart(par, p0, "E")
+    assert p1.taken
+    assert str_contains(p1.config.active.view_of(), "a2")
+    assert str_contains(p1.config.active.view_of(), "b2")
+    assert !str_contains(p1.config.active.view_of(), "a1")
+    assert !str_contains(p1.config.active.view_of(), "b1")
+    assert p1.config.is_done
+    assert str_contains(p1.actions.view_of(), "act_a") && str_contains(p1.actions.view_of(), "act_b")
+
+    // 2. Entering a child inside one region of a parallel state from outside enters ALL sibling regions
+    let enter_par = Statechart {
+        name: "enter_par",
+        initial: "idle",
+        states: [
+            StateNode { id: "idle", kind: .Atomic, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "P", kind: .Parallel, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "A", kind: .Compound, parent: "P", initial: "a1", on_entry: [], on_exit: [] },
+            StateNode { id: "a1", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "a2", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "B", kind: .Compound, parent: "P", initial: "b1", on_entry: [], on_exit: [] },
+            StateNode { id: "b1", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "b2", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "idle", event: "GO", target: "a2", guard: "", actions: [] },
+            Transition { source: "b1", event: "STEP_B", target: "b2", guard: "", actions: [] },
+        ],
+    }
+    let (e0, _) = initial_config(enter_par, [])
+    let e1 = step_statechart(enter_par, e0, "GO")
+    assert e1.taken
+    assert str_contains(e1.config.active.view_of(), "P")
+    assert str_contains(e1.config.active.view_of(), "A")
+    assert str_contains(e1.config.active.view_of(), "a2")
+    assert str_contains(e1.config.active.view_of(), "B")
+    assert str_contains(e1.config.active.view_of(), "b1")
+    let rep_par = model_check(enter_par, [], "", 64u64, 10u64, false)
+    assert str_contains(rep_par.reachable.view_of(), "B")
+    assert str_contains(rep_par.reachable.view_of(), "b1")
+    assert str_contains(rep_par.reachable.view_of(), "b2")
+
+    // 3. Truncated depth exploration MUST report truncated: true and ok: false
+    let trunc_json = "{\"name\":\"chain\",\"initial\":\"s0\",\"maxDepth\":1,\"states\":[{\"id\":\"s0\",\"kind\":\"atomic\"},{\"id\":\"s1\",\"kind\":\"atomic\"},{\"id\":\"s2\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"s0\",\"event\":\"A\",\"target\":\"s1\"},{\"source\":\"s1\",\"event\":\"B\",\"target\":\"s2\"}]}"
+    let rt = statechart_check_json(trunc_json)
+    assert rt.contains("\"truncated\":true") && rt.contains("\"ok\":false")
+
+    // 4. >128 states MUST fail explicitly with too_many_states and truncated: true
+    let s129 = std.bytes.Bytes.with_capacity(4096u64)
+    s129.push_str("{\"name\":\"big\",\"initial\":\"s0\",\"states\":[")
+    let si: u64 = 0u64
+    while si < 129u64 {
+        if si > 0u64 { s129.push_byte(44u8) }
+        s129.push_str("{\"id\":\"s$si\",\"kind\":\"atomic\"}")
+        si += 1u64
+    }
+    s129.push_str("],\"transitions\":[]}")
+    let rs = statechart_check_json(s129.view_of())
+    assert rs.contains("\"ok\":false") && rs.contains("\"truncated\":true") && rs.contains("too_many_states")
+
+    // 5. >256 transitions MUST fail explicitly with too_many_transitions and truncated: true
+    let t257 = std.bytes.Bytes.with_capacity(16384u64)
+    t257.push_str("{\"name\":\"bigt\",\"initial\":\"s0\",\"states\":[{\"id\":\"s0\",\"kind\":\"atomic\"},{\"id\":\"s1\",\"kind\":\"final\"}],\"transitions\":[")
+    let ti: u64 = 0u64
+    while ti < 257u64 {
+        if ti > 0u64 { t257.push_byte(44u8) }
+        t257.push_str("{\"source\":\"s0\",\"event\":\"E$ti\",\"target\":\"s1\"}")
+        ti += 1u64
+    }
+    t257.push_str("]}")
+    let rtr = statechart_check_json(t257.view_of())
+    assert rtr.contains("\"ok\":false") && rtr.contains("\"truncated\":true") && rtr.contains("too_many_transitions")
+}
+
+test "statechart_p1_initial_in_parallel_lcca_and_strict_json" {
+    // 1. initial pointing inside one region of a parallel state enters parallel parent and all sibling regions
+    let init_par = Statechart {
+        name: "init_par",
+        initial: "a1",
+        states: [
+            StateNode { id: "P", kind: .Parallel, parent: "", initial: "", on_entry: ["enter_P"], on_exit: ["exit_P"] },
+            StateNode { id: "A", kind: .Compound, parent: "P", initial: "a1", on_entry: [], on_exit: [] },
+            StateNode { id: "a1", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "a2", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "B", kind: .Compound, parent: "P", initial: "b1", on_entry: [], on_exit: [] },
+            StateNode { id: "b1", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "b2", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "A", event: "A_TO_A2", target: "a2", guard: "", actions: [] },
+        ],
+    }
+    let (c0, ia) = initial_config(init_par, [])
+    assert str_contains(c0.active.view_of(), "P")
+    assert str_contains(c0.active.view_of(), "A")
+    assert str_contains(c0.active.view_of(), "a1")
+    assert str_contains(c0.active.view_of(), "B")
+    assert str_contains(c0.active.view_of(), "b1")
+    assert str_contains(ia.view_of(), "enter_P")
+
+    // 2. W3C SCXML LCCA skips parallel state: A -> a2 inside P exits and re-enters P consistently
+    let s1 = step_statechart(init_par, c0, "A_TO_A2")
+    assert s1.taken
+    assert str_contains(s1.actions.view_of(), "exit_P")
+    assert str_contains(s1.actions.view_of(), "enter_P")
+    assert str_contains(s1.config.active.view_of(), "a2")
+    assert str_contains(s1.config.active.view_of(), "b1")
+
+    // 3. Strict JSON rejects null states/transitions, non-object elements, and duplicate root keys
+    assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"states\":null,\"transitions\":[]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"}],\"transitions\":null}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},123],\"transitions\":[]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"}],\"transitions\":[42]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"maxStates\":10,\"maxStates\":1,\"states\":[{\"id\":\"a\"}],\"transitions\":[]}").contains("\"code\":\"bad_json\"")
+}
+
