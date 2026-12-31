@@ -20,3 +20,6 @@ All notable changes to `blood-agent-suite` are documented in this file.
   - SHA-pinned `blood-scan.yml`, `ci.yml`, `pages.yml` (building fresh `_site/blood_agent_suite.wasm` with zero committed binaries), and `release.yml`.
   - Anti-slop, `STRICT_CSP`-compatible 6-tab Browser WASM Studio in `docs/`.
   - Verification & peer benchmark scripts in `bench/`.
+
+### Fixed
+- **`pkg/statechart` (`blood_statechart`):** Enforced W3C SCXML `chart.states` document order for active configurations (`initial_config`, `step_statechart`) and active-leaf iteration (`find_active_leaves`) so re-entering a state never changes transition conflict priority or diverges from `canonical_active_key`. Added bottom-up exit ordering (`exit_order_of`) so `on_exit` actions always run children before parents even when `chart.states` lists children before their parents (with cycle-safe termination). Replaced permissive `opt_str` lookups on `transitions[]` with strict single-pass field parsing that rejects duplicate keys and non-string `guard`, `target`, `source`, or `event` fields with `bad_json`. Verified with 49 Blood unit/property tests and 46/46 WASM checks (`421,294 B` raw / `162,011 B` gzip / `128,246 B` Brotli, `0` host imports; native CLI `1,076,736 B`).

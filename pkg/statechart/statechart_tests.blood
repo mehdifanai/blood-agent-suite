@@ -310,3 +310,114 @@ test "statechart_p1_initial_in_parallel_lcca_and_strict_json" {
     assert statechart_check_json("{\"name\":\"x\",\"initial\":\"a\",\"maxStates\":10,\"maxStates\":1,\"states\":[{\"id\":\"a\"}],\"transitions\":[]}").contains("\"code\":\"bad_json\"")
 }
 
+test "statechart_p1_doc_order_conflict_resolution_and_strict_transition_fields" {
+    // Re-entering a1 after GO -> BACK must NOT change transition priority vs b1 on X
+    // (document order keeps a1 ahead of b1 so a1 -X-> O1 always wins and O2 is never reached).
+    let doc_json = "{\"name\":\"doc_order\",\"initial\":\"P\",\"states\":[{\"id\":\"P\",\"kind\":\"parallel\"},{\"id\":\"A\",\"kind\":\"compound\",\"parent\":\"P\",\"initial\":\"a1\"},{\"id\":\"a1\",\"kind\":\"atomic\",\"parent\":\"A\"},{\"id\":\"a2\",\"kind\":\"atomic\",\"parent\":\"A\"},{\"id\":\"B\",\"kind\":\"compound\",\"parent\":\"P\",\"initial\":\"b1\"},{\"id\":\"b1\",\"kind\":\"atomic\",\"parent\":\"B\"},{\"id\":\"O1\",\"kind\":\"final\"},{\"id\":\"O2\",\"kind\":\"final\"}],\"transitions\":[{\"source\":\"a1\",\"event\":\"X\",\"target\":\"O1\"},{\"source\":\"b1\",\"event\":\"X\",\"target\":\"O2\",\"guard\":\"active:a1\"},{\"source\":\"a1\",\"event\":\"GO\",\"target\":\"a2\"},{\"source\":\"a2\",\"event\":\"BACK\",\"target\":\"a1\"}],\"invariant\":\"!active:O2\",\"events\":[\"GO\",\"BACK\",\"X\"]}"
+    let res = statechart_check_json(doc_json)
+    assert res.contains("\"ok\":true")
+    assert res.contains("\"invariantViolated\":false")
+    assert res.contains("\"finalActive\":[\"O1\"]")
+    assert !res.contains("\"finalActive\":[\"O2\"]")
+    assert res.contains("\"finalDone\":true")
+
+    // Direct step_statechart check with deliberately reversed config.active order
+    let chart = Statechart {
+        name: "doc_order_direct",
+        initial: "P",
+        states: [
+            StateNode { id: "P", kind: .Parallel, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "A", kind: .Compound, parent: "P", initial: "a1", on_entry: [], on_exit: [] },
+            StateNode { id: "a1", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "a2", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "B", kind: .Compound, parent: "P", initial: "b1", on_entry: [], on_exit: [] },
+            StateNode { id: "b1", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "O1", kind: .Final, parent: "", initial: "", on_entry: [], on_exit: [] },
+            StateNode { id: "O2", kind: .Final, parent: "", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "a1", event: "X", target: "O1", guard: "", actions: [] },
+            Transition { source: "b1", event: "X", target: "O2", guard: "active:a1", actions: [] },
+            Transition { source: "a1", event: "GO", target: "a2", guard: "", actions: [] },
+            Transition { source: "a2", event: "BACK", target: "a1", guard: "", actions: [] },
+        ],
+    }
+    let (c0, _) = initial_config(chart, [])
+    let c1 = step_statechart(chart, c0, "GO").config
+    let c2 = step_statechart(chart, c1, "BACK").config
+    assert c2.active == c0.active
+    let c3 = step_statechart(chart, c2, "X").config
+    assert c3.active.len() == 1u64 && c3.active[0u64] == "O1" && c3.is_done
+
+    // Even if a caller supplies active in reverse activation order, find_active_leaves uses doc order
+    let rev_cfg = Configuration { active: ["P", "B", "b1", "A", "a1"], context: [], history: [], is_done: false }
+    let c_rev = step_statechart(chart, rev_cfg, "X").config
+    assert c_rev.active.len() == 1u64 && c_rev.active[0u64] == "O1"
+
+    // Non-string guard and target (plus source/event and duplicate transition keys) fail cleanly with bad_json
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":false}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":123}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":null}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":123}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":null}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":[\"b\"]}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":\"false\",\"guard\":\"\"}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":1,\"event\":\"GO\",\"target\":\"b\"}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":1,\"target\":\"b\"}]}").contains("\"code\":\"bad_json\"")
+
+    // Also ensure initial pointing inside second sibling region yields document-order active states
+    let chart_b = Statechart {
+        name: "init_b1",
+        initial: "b1",
+        states: chart.states,
+        transitions: chart.transitions,
+    }
+    let (cb0, _) = initial_config(chart_b, [])
+    assert cb0.active == c0.active
+
+    // Child-before-parent chart.states must still run onExit actions bottom-up (children before parents)
+    let cbp_chart = Statechart {
+        name: "cbp_exit",
+        initial: "P",
+        states: [
+            StateNode { id: "a1", kind: .Atomic, parent: "A", initial: "", on_entry: [], on_exit: ["exit_a1"] },
+            StateNode { id: "A", kind: .Compound, parent: "P", initial: "a1", on_entry: [], on_exit: ["exit_A"] },
+            StateNode { id: "b1", kind: .Atomic, parent: "B", initial: "", on_entry: [], on_exit: ["exit_b1"] },
+            StateNode { id: "B", kind: .Compound, parent: "P", initial: "b1", on_entry: [], on_exit: ["exit_B"] },
+            StateNode { id: "P", kind: .Parallel, parent: "", initial: "", on_entry: [], on_exit: ["exit_P"] },
+            StateNode { id: "O1", kind: .Final, parent: "", initial: "", on_entry: [], on_exit: [] },
+        ],
+        transitions: [
+            Transition { source: "a1", event: "X", target: "O1", guard: "", actions: [] },
+        ],
+    }
+    let (cbp0, _) = initial_config(cbp_chart, [])
+    let cbp1 = step_statechart(cbp_chart, cbp0, "X")
+    assert cbp1.taken && cbp1.actions.len() == 5u64
+    assert cbp1.actions[0u64] == "exit_b1"
+    assert cbp1.actions[1u64] == "exit_B"
+    assert cbp1.actions[2u64] == "exit_a1"
+    assert cbp1.actions[3u64] == "exit_A"
+    assert cbp1.actions[4u64] == "exit_P"
+
+    // Extra non-string guard/target types and escaped duplicate transition key
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":[]}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":{}}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":false}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":{}}]}").contains("\"code\":\"bad_json\"")
+    assert statechart_check_json("{\"name\":\"g\",\"initial\":\"a\",\"states\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"transitions\":[{\"source\":\"a\",\"event\":\"GO\",\"target\":\"b\",\"guard\":\"false\",\"g\\u0075ard\":\"\"}]}").contains("\"code\":\"bad_json\"")
+
+    // Cyclic parent pointers must terminate cleanly in exit_order_of
+    let cyc_chart = Statechart {
+        name: "cyc",
+        initial: "a",
+        states: [
+            StateNode { id: "a", kind: .Compound, parent: "b", initial: "", on_entry: [], on_exit: ["exit_a"] },
+            StateNode { id: "b", kind: .Compound, parent: "a", initial: "", on_entry: [], on_exit: ["exit_b"] },
+        ],
+        transitions: [],
+    }
+    let cyc_ord = exit_order_of(cyc_chart, ["a", "b"], ["a", "b"])
+    assert cyc_ord.len() == 2u64
+}
+

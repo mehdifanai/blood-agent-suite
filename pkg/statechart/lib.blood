@@ -518,6 +518,24 @@ priv fn queue_parallel_siblings(
     }
 }
 
+priv fn sort_in_doc_order(chart: Statechart, active: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < chart.states.len() {
+        let sid = chart.states[i].id
+        if str_contains(active, sid) {
+            push_unique(mut out, sid)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < active.len() {
+        push_unique(mut out, active[j])
+        j += 1u64
+    }
+    out
+}
+
 /// Computes the initial active configuration for a statechart, entering any
 /// compound/parallel ancestors and sibling parallel regions if `chart.initial`
 /// points inside a nested state.
@@ -554,8 +572,9 @@ pub fn initial_config(chart: Statechart, context: [ContextVar]) -> (Configuratio
             psi += 1u64
         }
     }
-    let done = compute_is_done(chart, active.view_of())
-    (Configuration { active, context: clone_ctx(context), history: [], is_done: done }, actions)
+    let ordered_active = sort_in_doc_order(chart, active.view_of())
+    let done = compute_is_done(chart, ordered_active.view_of())
+    (Configuration { active: ordered_active, context: clone_ctx(context), history: [], is_done: done }, actions)
 }
 
 priv fn find_lca(chart: Statechart, a: str, b: str) -> str {
@@ -631,27 +650,83 @@ priv fn sets_overlap(a: [str], b: [str]) -> bool {
 priv fn find_active_leaves(chart: Statechart, active: [str]) -> Vec<str> {
     let leaves: Vec<str> = []
     let i: u64 = 0u64
-    while i < active.len() {
-        let sid = active[i]
-        let has_active_child = false
-        let j: u64 = 0u64
-        while j < active.len() {
-            if j != i {
-                if find_node_idx(chart, active[j]) is .Some(cidx) {
-                    if chart.states[cidx].parent == sid {
-                        has_active_child = true
-                        break
+    while i < chart.states.len() {
+        let sid = chart.states[i].id
+        if str_contains(active, sid) && !str_contains(leaves.view_of(), sid) {
+            let has_active_child = false
+            let j: u64 = 0u64
+            while j < active.len() {
+                if active[j] != sid {
+                    if find_node_idx(chart, active[j]) is .Some(cidx) {
+                        if chart.states[cidx].parent == sid {
+                            has_active_child = true
+                            break
+                        }
                     }
                 }
+                j += 1u64
             }
-            j += 1u64
-        }
-        if !has_active_child {
-            leaves.push(sid.clone())
+            if !has_active_child {
+                leaves.push(sid.clone())
+            }
         }
         i += 1u64
     }
     leaves
+}
+
+priv fn exit_order_of(chart: Statechart, active: [str], all_exited: [str]) -> Vec<str> {
+    let exiting: Vec<str> = []
+    let emitted: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < active.len() {
+        if str_contains(all_exited, active[i]) && !str_contains(exiting.view_of(), active[i]) {
+            exiting.push(active[i].clone())
+            emitted.push(false)
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    while out.len() < exiting.len() {
+        let picked = false
+        let idx = exiting.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if !emitted[idx] {
+                let cand = exiting[idx]
+                let has_unemitted_desc = false
+                if !cand.is_empty() {
+                    let j: u64 = 0u64
+                    while j < exiting.len() {
+                        if j != idx && !emitted[j] && is_descendant_of(chart, exiting[j], cand) {
+                            has_unemitted_desc = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                }
+                if !has_unemitted_desc {
+                    emitted[idx] = true
+                    out.push(cand.clone())
+                    picked = true
+                    break
+                }
+            }
+        }
+        if !picked {
+            // Break cycles in malformed parent graphs while preserving reverse active order
+            let k = exiting.len()
+            while k > 0u64 {
+                k -= 1u64
+                if !emitted[k] {
+                    emitted[k] = true
+                    out.push(exiting[k].clone())
+                    break
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Performs one deterministic SCXML-style transition step for `event`,
@@ -746,27 +821,27 @@ pub fn step_statechart(chart: Statechart, config: Configuration, event: str) -> 
 
     let next_hist = clone_hist(config.history.view_of())
     // Save shallow history for compound states being exited, and run exit actions bottom-up
-    let ei = config.active.len()
-    while ei > 0u64 {
-        ei -= 1u64
-        let aid = config.active[ei]
-        if str_contains(all_exited.view_of(), aid) {
-            if find_node_idx(chart, aid) is .Some(nidx) {
-                let node = chart.states[nidx]
-                if !node.parent.is_empty() && str_contains(all_exited.view_of(), node.parent) {
-                    if find_node_idx(chart, node.parent) is .Some(pidx) {
-                        if chart.states[pidx].kind == .Compound {
-                            set_history(mut next_hist, node.parent, node.id)
-                        }
+    // regardless of whether chart.states lists children before their parents.
+    let exit_order = exit_order_of(chart, config.active.view_of(), all_exited.view_of())
+    let ei: u64 = 0u64
+    while ei < exit_order.len() {
+        let aid = exit_order[ei]
+        if find_node_idx(chart, aid) is .Some(nidx) {
+            let node = chart.states[nidx]
+            if !node.parent.is_empty() && str_contains(all_exited.view_of(), node.parent) {
+                if find_node_idx(chart, node.parent) is .Some(pidx) {
+                    if chart.states[pidx].kind == .Compound {
+                        set_history(mut next_hist, node.parent, node.id)
                     }
                 }
-                let xi: u64 = 0u64
-                while xi < node.on_exit.len() {
-                    actions.push(node.on_exit[xi].clone())
-                    xi += 1u64
-                }
+            }
+            let xi: u64 = 0u64
+            while xi < node.on_exit.len() {
+                actions.push(node.on_exit[xi].clone())
+                xi += 1u64
             }
         }
+        ei += 1u64
     }
     let next_active: Vec<str> = []
     let ki: u64 = 0u64
@@ -838,13 +913,14 @@ pub fn step_statechart(chart: Statechart, config: Configuration, event: str) -> 
         psi += 1u64
     }
 
-    let done = compute_is_done(chart, next_active.view_of())
+    let ordered_active = sort_in_doc_order(chart, next_active.view_of())
+    let done = compute_is_done(chart, ordered_active.view_of())
     StepResult {
         taken: true,
         event: event.clone(),
         actions,
         config: Configuration {
-            active: next_active,
+            active: ordered_active,
             context: clone_ctx(config.context.view_of()),
             history: next_hist,
             is_done: done,
@@ -1388,11 +1464,60 @@ pub fn statechart_check_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
                         write_sc_err(mut out, false, "bad_json", "transition entry must be an object")
                         return
                     }
-                    let source = (tc.opt_str("source") catch { std.json.Bad { .. } => .None }) ?? ""
-                    let event = (tc.opt_str("event") catch { std.json.Bad { .. } => .None }) ?? ""
-                    let target = (tc.opt_str("target") catch { std.json.Bad { .. } => .None }) ?? ""
-                    let guard = (tc.opt_str("guard") catch { std.json.Bad { .. } => .None }) ?? ""
-                    let actions = read_str_vec(tc, "actions")
+                    let source = ""
+                    let event = ""
+                    let target = ""
+                    let guard = ""
+                    let actions: Vec<str> = []
+                    let seen_tr: Vec<str> = []
+                    let trit = tc
+                    loop {
+                        let tf_opt = trit.next_field() catch {
+                            std.json.Bad { .. } => { write_sc_err(mut out, false, "bad_json", "malformed transition field"); return }
+                        }
+                        let .Some(tf) = tf_opt else { break }
+                        let tfk = tf.key_str() catch {
+                            std.json.Bad { .. } => { write_sc_err(mut out, false, "bad_json", "invalid transition field key"); return }
+                        }
+                        if str_contains(seen_tr.view_of(), tfk) {
+                            write_sc_err(mut out, false, "bad_json", "duplicate transition key: $tfk")
+                            return
+                        }
+                        seen_tr.push(tfk.clone())
+                        let tvc = tf.value
+                        match tfk {
+                            "source" => {
+                                source = try { parse_sc_str(tvc, "source")? } catch { e => { write_sc_err(mut out, false, "bad_json", e.msg); return } }
+                            }
+                            "event" => {
+                                event = try { parse_sc_str(tvc, "event")? } catch { e => { write_sc_err(mut out, false, "bad_json", e.msg); return } }
+                            }
+                            "target" => {
+                                target = try { parse_sc_str(tvc, "target")? } catch { e => { write_sc_err(mut out, false, "bad_json", e.msg); return } }
+                            }
+                            "guard" => {
+                                guard = try { parse_sc_str(tvc, "guard")? } catch { e => { write_sc_err(mut out, false, "bad_json", e.msg); return } }
+                            }
+                            "actions" => {
+                                let ak = tvc.kind() catch {
+                                    std.json.Bad { .. } => { write_sc_err(mut out, false, "bad_json", "invalid transition actions"); return }
+                                }
+                                if ak == .Array {
+                                    let ait = tvc
+                                    let ai: u64 = 0u64
+                                    while ai < 64u64 {
+                                        let ael = ait.next_elem() catch { std.json.Bad { .. } => .None }
+                                        let .Some(aec) = ael else { break }
+                                        if (try aec.as_str()) is .Ok(as_) {
+                                            actions.push(as_)
+                                        }
+                                        ai += 1u64
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     if !source.is_empty() && !event.is_empty() && !target.is_empty() {
                         transitions.push(Transition { source, event, target, guard, actions })
                     }

@@ -416,6 +416,97 @@ const checks = [
       && initPar.traceActions.includes("exit_P") && initPar.traceActions.filter((x) => x === "enter_P").length === 2
       && badSt.ok === false && badSt.error?.code === "bad_json" && badEl.ok === false && badEl.error?.code === "bad_json";
   })()],
+  ["p1_statechart_doc_order_and_strict_transition_fields", (() => {
+    const doc = callExport("statechart_check", {
+      name: "doc_order",
+      initial: "P",
+      states: [
+        { id: "P", kind: "parallel" },
+        { id: "A", kind: "compound", parent: "P", initial: "a1" },
+        { id: "a1", kind: "atomic", parent: "A" },
+        { id: "a2", kind: "atomic", parent: "A" },
+        { id: "B", kind: "compound", parent: "P", initial: "b1" },
+        { id: "b1", kind: "atomic", parent: "B" },
+        { id: "O1", kind: "final" },
+        { id: "O2", kind: "final" },
+      ],
+      transitions: [
+        { source: "a1", event: "X", target: "O1" },
+        { source: "b1", event: "X", target: "O2", guard: "active:a1" },
+        { source: "a1", event: "GO", target: "a2" },
+        { source: "a2", event: "BACK", target: "a1" },
+      ],
+      invariant: "!active:O2",
+      events: ["GO", "BACK", "X"],
+    }).data;
+    const badGuardBool = callExport("statechart_check", {
+      name: "bg", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: "b", guard: false }],
+    }).data;
+    const badGuardNull = callExport("statechart_check", {
+      name: "bg", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: "b", guard: null }],
+    }).data;
+    const badGuardNum = callExport("statechart_check", {
+      name: "bg", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: "b", guard: 123 }],
+    }).data;
+    const badTargetNum = callExport("statechart_check", {
+      name: "bt", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: 123 }],
+    }).data;
+    const badTargetNull = callExport("statechart_check", {
+      name: "bt", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: null }],
+    }).data;
+    const dupGuard = callExport("statechart_check", '{"name":"dg","initial":"a","states":[{"id":"a"},{"id":"b"}],"transitions":[{"source":"a","event":"GO","target":"b","guard":"false","guard":""}]}').data;
+    const escDupGuard = callExport("statechart_check", '{"name":"edg","initial":"a","states":[{"id":"a"},{"id":"b"}],"transitions":[{"source":"a","event":"GO","target":"b","guard":"false","g\\u0075ard":""}]}').data;
+    const badGuardArr = callExport("statechart_check", {
+      name: "bg", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: "b", guard: [] }],
+    }).data;
+    const badTargetBool = callExport("statechart_check", {
+      name: "bt", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: "GO", target: false }],
+    }).data;
+    const badSourceNum = callExport("statechart_check", {
+      name: "bs", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: 1, event: "GO", target: "b" }],
+    }).data;
+    const badEventNum = callExport("statechart_check", {
+      name: "be", initial: "a", states: [{ id: "a" }, { id: "b" }],
+      transitions: [{ source: "a", event: 1, target: "b" }],
+    }).data;
+    const cbpExit = callExport("statechart_check", {
+      name: "cbp_exit",
+      initial: "P",
+      states: [
+        { id: "a1", kind: "atomic", parent: "A", onExit: ["exit_a1"] },
+        { id: "A", kind: "compound", parent: "P", initial: "a1", onExit: ["exit_A"] },
+        { id: "b1", kind: "atomic", parent: "B", onExit: ["exit_b1"] },
+        { id: "B", kind: "compound", parent: "P", initial: "b1", onExit: ["exit_B"] },
+        { id: "P", kind: "parallel", onExit: ["exit_P"] },
+        { id: "O1", kind: "final" },
+      ],
+      transitions: [{ source: "a1", event: "X", target: "O1" }],
+      events: ["X"],
+    }).data;
+    const cbpOk = JSON.stringify(cbpExit.traceActions) === JSON.stringify(["exit_b1", "exit_B", "exit_a1", "exit_A", "exit_P"]);
+    return doc.ok === true && doc.invariantViolated === false && doc.finalDone === true
+      && doc.finalActive?.length === 1 && doc.finalActive[0] === "O1"
+      && badGuardBool.ok === false && badGuardBool.error?.code === "bad_json"
+      && badGuardNull.ok === false && badGuardNull.error?.code === "bad_json"
+      && badGuardNum.ok === false && badGuardNum.error?.code === "bad_json"
+      && badGuardArr.ok === false && badGuardArr.error?.code === "bad_json"
+      && badTargetNum.ok === false && badTargetNum.error?.code === "bad_json"
+      && badTargetNull.ok === false && badTargetNull.error?.code === "bad_json"
+      && badTargetBool.ok === false && badTargetBool.error?.code === "bad_json"
+      && dupGuard.ok === false && dupGuard.error?.code === "bad_json"
+      && escDupGuard.ok === false && escDupGuard.error?.code === "bad_json"
+      && badSourceNum.ok === false && badSourceNum.error?.code === "bad_json"
+      && badEventNum.ok === false && badEventNum.error?.code === "bad_json"
+      && cbpOk;
+  })()],
 ];
 
 const failed = checks.filter(([, ok]) => !ok).map(([n]) => n);

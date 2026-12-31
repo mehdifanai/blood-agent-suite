@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-agent-suite" width="440" />
 </picture>
 
-A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundling **six zero-capability (`caps: []`) agent, capability, statechart, and supply-chain libraries** with a `0`-import 6-export WebAssembly C-ABI module (`124.4 KiB` Brotli) and a native CLI wrapper.
+A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundling **six zero-capability (`caps: []`) agent, capability, statechart, and supply-chain libraries** with a `0`-import 6-export WebAssembly C-ABI module (`125.2 KiB` Brotli) and a native CLI wrapper.
 
 [Live WASM Studio](https://mehdifanai.github.io/blood-agent-suite/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -44,7 +44,7 @@ A multi-package pure-[Blood](https://blood-lang.org) (`v0.0.28`) workspace bundl
 GitHub Pages builds `blood_agent_suite.wasm` directly from source into `_site/blood_agent_suite.wasm` (zero committed `.wasm` binaries in Git):
 
 - **Live URL:** [mehdifanai.github.io/blood-agent-suite](https://mehdifanai.github.io/blood-agent-suite/)
-- **WASM Module:** `415,995 B` (`406.2 KiB`) raw · `160,364 B` (`156.6 KiB`) gzip · **`127,350 B` (`124.4 KiB`) Brotli** · **`0` host imports** · 6 C-ABI exports
+- **WASM Module:** `421,294 B` (`411.4 KiB`) raw · `162,011 B` (`158.2 KiB`) gzip · **`128,246 B` (`125.2 KiB`) Brotli** · **`0` host imports** · 6 C-ABI exports
 
 ---
 
@@ -68,7 +68,7 @@ Measured locally on `Windows x64` (`4,000` iterations/workload, 20 batched media
 ## Quick Start
 
 ```sh
-# 1. Check, lint (0 warnings, 0 advice), and run all 48 unit + pkg/verify property tests
+# 1. Check, lint (0 warnings, 0 advice), and run all 49 unit + pkg/verify property tests
 blood --db .blood-db check --all-errors
 blood --db .blood-db lint
 blood --db .blood-db test --release

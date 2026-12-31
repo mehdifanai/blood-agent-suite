@@ -6,10 +6,10 @@ All numbers below were measured locally on **`Windows x64`** with Blood `v0.0.28
 
 | Artifact | Size |
 | --- | ---: |
-| `blood_agent_suite.wasm` (`--opt z --lto full`, `0` host imports, 6 exports) | `415,995 B` (`406.2 KiB`) raw |
-| `blood_agent_suite.wasm` (gzip level 9) | `160,364 B` (`156.6 KiB`) |
-| `blood_agent_suite.wasm` (Brotli) | `127,350 B` (`124.4 KiB`) |
-| `agent_suite_cli.exe` (`--release --opt 3 --lto full`, zero `std.os.Libc`) | `1,051,136 B` (`1,026.5 KiB`) |
+| `blood_agent_suite.wasm` (`--opt z --lto full`, `0` host imports, 6 exports) | `421,294 B` (`411.4 KiB`) raw |
+| `blood_agent_suite.wasm` (gzip level 9) | `162,011 B` (`158.2 KiB`) |
+| `blood_agent_suite.wasm` (Brotli) | `128,246 B` (`125.2 KiB`) |
+| `agent_suite_cli.exe` (`--release --opt 3 --lto full`, zero `std.os.Libc`) | `1,076,736 B` (`1,051.5 KiB`) |
 
 ## Latency & Throughput (`4,000` iters/workload, 20 batched medians)
 

@@ -32,7 +32,7 @@
     <section class="hero" aria-labelledby="hero-heading">
       <h1 id="hero-heading">Six Pure-Blood Agent &amp; Verification Engines in Zero-Import WebAssembly</h1>
       <p class="lead">
-        Workspace bundle on Blood <code>v0.0.28</code> combining DAP 1.68 debugging, AG-UI atomic RFC 6902 state patching, UCAN v1 linear capability attenuation, hierarchical SCXML model checking, DSSE/in-toto/SLSA v1 provenance policy, and an ACP/A2A/AG-UI/DAP mesh loop guard inside one <code>124.4 KiB</code> Brotli WASM module with zero host imports.
+        Workspace bundle on Blood <code>v0.0.28</code> combining DAP 1.68 debugging, AG-UI atomic RFC 6902 state patching, UCAN v1 linear capability attenuation, hierarchical SCXML model checking, DSSE/in-toto/SLSA v1 provenance policy, and an ACP/A2A/AG-UI/DAP mesh loop guard inside one <code>125.2 KiB</code> Brotli WASM module with zero host imports.
       </p>
       <div class="status-strip" role="note" aria-label="Execution boundary and cryptographic verification notice">
         <span class="pill pill-ok" id="wasm-status">loading blood_agent_suite.wasm…</span>
@@ -158,7 +158,7 @@
         <button type="button" id="btn-live-bench" class="btn btn-secondary">Measure Live in Browser (200&times;)</button>
       </div>
       <p class="section-note">
-        Measured locally on <code>Windows x64</code> (<code>4,000</code> iterations per workload, 20 batched medians). Artifact sizes: <code>blood_agent_suite.wasm</code> <strong>415,995 B</strong> raw (<strong>160,364 B</strong> gzip, <strong>127,350 B</strong> Brotli, <code>0</code> imports); <code>agent_suite_cli.exe</code> <strong>1,051,136 B</strong>. Node.js and Python peer snippets are minimal baselines omitting full RFC 6901/6902 validation, path traversal/glob attenuation, deadlock/livelock analysis, and algebraic-effect dispatch.
+        Measured locally on <code>Windows x64</code> (<code>4,000</code> iterations per workload, 20 batched medians). Artifact sizes: <code>blood_agent_suite.wasm</code> <strong>421,294 B</strong> raw (<strong>162,011 B</strong> gzip, <strong>128,246 B</strong> Brotli, <code>0</code> imports); <code>agent_suite_cli.exe</code> <strong>1,076,736 B</strong>. Node.js and Python peer snippets are minimal baselines omitting full RFC 6901/6902 validation, path traversal/glob attenuation, deadlock/livelock analysis, and algebraic-effect dispatch.
       </p>
       <div class="live-bench-line" id="live-bench-out" aria-live="polite">Click “Measure Live in Browser” to time all 6 WASM exports directly in this tab.</div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="Measured benchmark table">
