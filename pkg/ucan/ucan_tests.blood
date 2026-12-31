@@ -390,7 +390,7 @@ test "ucan_ed25519_rfc8032_vectors_and_noncanonical_s" {
         assert !VerifySigCap.verify("did:key:v1", "", "ed25519-b64:$urlsafe_b64")
     }
 
-    // Identity (00..00), small-order (0100..00), and non-canonical y=p-1 / y=p pubkeys rejected
+    // Small-order (00..00, order 4), identity (0100..00, order 1), and non-canonical y=p-1 / y=p pubkeys rejected
     let pk_zero = ucan_seed_from_hex("0000000000000000000000000000000000000000000000000000000000000000")
     let pk_one = ucan_seed_from_hex("0100000000000000000000000000000000000000000000000000000000000000")
     let pk_noncanon = ucan_seed_from_hex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")

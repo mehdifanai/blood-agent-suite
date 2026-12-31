@@ -184,7 +184,15 @@ const edPayloads = {
   }),
 };
 const edExportMap = { ucan_ed25519_2hop: "ucan_verify_chain", intoto_ed25519_1sig: "intoto_verify" };
+const dec = new TextDecoder();
 const edWasmResults = {};
+function assertEd25519Result(key, outPtr, n) {
+  const parsed = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, outPtr, n)));
+  const ok = key === "ucan_ed25519_2hop" ? parsed.valid === true : parsed.verified === true;
+  if (!ok || parsed.cryptographicVerification !== true) {
+    throw new Error(`${key} Ed25519 benchmark returned non-verified output: ${JSON.stringify(parsed)}`);
+  }
+}
 for (const [key, expName] of Object.entries(edExportMap)) {
   const inBytes = enc.encode(edPayloads[key]);
   const inPtr = ex.blood_alloc(inBytes.length, 16) >>> 0;
@@ -194,14 +202,18 @@ for (const [key, expName] of Object.entries(edExportMap)) {
   for (let w = 0; w < 5; w++) {
     const n = ex[expName](inPtr, inBytes.length, outPtr, outCap);
     if (n <= 0) throw new Error(`${expName} warmup returned ${n}`);
+    if (w === 0) assertEd25519Result(key, outPtr, n);
   }
   const edIters = 50;
   const t0 = process.hrtime.bigint();
+  let lastN = 0;
   for (let i = 0; i < edIters; i++) {
     const n = ex[expName](inPtr, inBytes.length, outPtr, outCap);
     if (n <= 0) throw new Error(`${expName} returned ${n}`);
+    lastN = n;
   }
   const meanUs = Number(process.hrtime.bigint() - t0) / edIters / 1000;
+  assertEd25519Result(key, outPtr, lastN);
   edWasmResults[key] = { mean_us: Number(meanUs.toFixed(1)), iters: edIters };
   ex.blood_free(inPtr, inBytes.length);
   ex.blood_free(outPtr, outCap);
